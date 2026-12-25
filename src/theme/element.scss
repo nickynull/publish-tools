@@ -348,3 +348,12 @@
 		overflow-y: auto;
 	}
 }
+
+// 远程命令输入框：长命令（如编码后的 PowerShell 脚本）需要多行可读
+.remote-command-dialog {
+	.el-message-box__input textarea {
+		height: 9rem;
+		resize: vertical;
+		word-break: break-all;
+	}
+}

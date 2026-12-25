@@ -124,6 +124,20 @@ const MODULE_NAMES = {
 	wpfClient: "WpfClient",
 };
 
+// PowerShell 单引号字面量转义（路径/内容中的单引号需成对）
+export const escapePowerShellLiteral = (text: string) => text.replace(/'/g, "''");
+// 组装 Windows 下的 PowerShell 调用（-EncodedCommand 形式）
+// Windows 经 sshd 默认 shell（GBK 代码页）传中文会乱码，服务名中的 $ 也会被展开，必须编码后再传
+export const buildPowerShellEncodedCommand = (script: string) => {
+	// -EncodedCommand 期望 UTF-16LE 字节流的 base64（中文均为 BMP 字符，charCodeAt 可安全编码）
+	const utf16leBytes = new Uint8Array(
+		new Uint16Array(Array.from(script).map((c) => c.charCodeAt(0))).buffer
+	);
+	let binary = "";
+	for (let i = 0; i < utf16leBytes.length; i++) binary += String.fromCharCode(utf16leBytes[i]);
+	return `powershell -NoProfile -EncodedCommand ${btoa(binary)}`;
+};
+
 export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 	const { printInfoLog, updateLogProgress, setLogProgressText, logPrintInfo } = log;
 
@@ -355,21 +369,8 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 		return cmdInvoke("execute_remote_command", args);
 	};
 
-	// PowerShell 单引号字面量转义（路径/内容中的单引号需成对）
-	const escapePowerShellLiteral = (text: string) => text.replace(/'/g, "''");
 	// POSIX 单引号字面量转义（shell 单引号内单引号写成 '\''）
 	const escapePosixLiteral = (text: string) => text.replace(/'/g, `'\\''`);
-	// 组装 Windows 下的 PowerShell 调用（-EncodedCommand 形式）
-	// Windows 经 sshd 默认 shell（GBK 代码页）传中文会乱码，暂存路径/日志内容可能含中文，必须编码后再传
-	const buildPowerShellEncodedCommand = (script: string) => {
-		// -EncodedCommand 期望 UTF-16LE 字节流的 base64（中文均为 BMP 字符，charCodeAt 可安全编码）
-		const utf16leBytes = new Uint8Array(
-			new Uint16Array(Array.from(script).map((c) => c.charCodeAt(0))).buffer
-		);
-		let binary = "";
-		for (let i = 0; i < utf16leBytes.length; i++) binary += String.fromCharCode(utf16leBytes[i]);
-		return `powershell -NoProfile -EncodedCommand ${btoa(binary)}`;
-	};
 	// Windows 远程脚本统一入口：首句把控制台输出编码设为 UTF8（配合后端 smart_decode_bytes），
 	// 后续脚本可含中文路径/文件名，不会再被 sshd 的 GBK 代码页解坏
 	const buildWindowsScript = (...scriptLines: string[]) =>
@@ -393,7 +394,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 		let result;
 		if (params.isWindows) {
 			// 单引号内英文单引号需成对转义（PowerShell 字符串字面量规则）
-			const script = `Add-Content -LiteralPath '${escapePowerShellLiteral(params.logPath)}' -Value '${escapePowerShellLiteral(fullLine)}' -Encoding UTF8`;
+			const script = `Add-Content -LiteralPath '${escapePowerShellLiteral(params.logPath)}' -Value '${escapePowerShellLiteral(fullLine)}' -Encoding UTF8 -ErrorAction Stop`;
 			result = await execRemote({
 				username: params.username,
 				password: params.password,
@@ -594,13 +595,15 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 
 	// ==================== 服务启停（STEP 独立实现） ====================
 
-	// 验证[Windows]服务是否已关闭
-	const isWinServiceStop = async (username: string, password: string, server: string, serviceName: string) => {
-		const invokeResult = await execRemote({ username, password, server, command: `sc query "${serviceName}"` });
-		if (invokeResult.data && String(invokeResult.data).includes("STOPPED")) {
-			return true;
+	// 验证[Windows]服务是否已关闭（null=状态查询失败，不能当作已停止/已启动）
+	const isWinServiceStop = async (username: string, password: string, server: string, serviceName: string): Promise<boolean | null> => {
+		const invokeResult = await execRemote({ username, password, server, command: buildPowerShellEncodedCommand(`sc.exe query '${escapePowerShellLiteral(serviceName)}'`) });
+		const output = String(invokeResult.data || "");
+		if (invokeResult.code !== 0 || !output.includes("SERVICE_NAME") || !output.includes("STATE")) {
+			printInfoLog(`查询服务 ${serviceName} 状态失败：${output || invokeResult.data}`, "log-error");
+			return null;
 		}
-		return false;
+		return output.includes("STOPPED");
 	};
 
 	// 切换Windows服务（sc stop/start + 轮询等待目标状态）
@@ -613,6 +616,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 	) => {
 		const actionText = action === "stop" ? "停止" : "启动";
 		const isStop = await isWinServiceStop(username, password, server, serviceName);
+		if (isStop === null) return false;
 		if (action == "stop" && isStop) return true;
 		if (action == "start" && !isStop) return true;
 
@@ -622,10 +626,10 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			username,
 			password,
 			server,
-			command: `sc ${action} "${serviceName}"`,
+			command: buildPowerShellEncodedCommand(`sc.exe ${action} '${escapePowerShellLiteral(serviceName)}'`),
 			...getRetryArgs("service"),
 		});
-		if (switchServerResult.code !== 0) {
+		if (switchServerResult.code !== 0 || /(?:FAILED\s+\d+|Access is denied|拒绝访问)/i.test(String(switchServerResult.data || ""))) {
 			printInfoLog(`sc ${action} "${serviceName}" 执行失败：${switchServerResult.data}`, "log-error");
 			return false;
 		}
@@ -642,6 +646,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			if (checkStop()) return false;
 			pollCount++;
 			const stopped = await isWinServiceStop(username, password, server, serviceName);
+			if (stopped === null) return false;
 			if (action === "stop" && stopped) {
 				printInfoLog(`已确认服务${actionText}（轮询 ${pollCount} 次，耗时 ${formatElapsed(Date.now() - switchStartTime)}）`);
 				return true;
@@ -827,7 +832,8 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 						command: buildWindowsScript(
 							`$base = '${escapePowerShellLiteral(backupBase.replace(/\//g, "\\"))}'`,
 							"New-Item -ItemType Directory -Force -Path $base | Out-Null",
-							"Get-ChildItem -LiteralPath $base -Force | Remove-Item -Recurse -Force"
+							"Get-ChildItem -LiteralPath $base -Force | Remove-Item -Recurse -Force -ErrorAction Stop",
+							"if (-not (Test-Path -LiteralPath $base)) { Write-Output 'BACKUP_DIR_MISSING'; exit 1 }"
 						),
 					});
 				} else if (serverInfo.os === 2) {
@@ -841,7 +847,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 					printInfoLog(`未找到 ${displayOs(Number(serverInfo.os))} 部署环境，请检查.`, "log-error");
 					return false;
 				}
-				if (mkdirResult.code !== 0) {
+				if (mkdirResult.code !== 0 || String(mkdirResult.data || "").includes("BACKUP_DIR_MISSING")) {
 					printInfoLog(`准备备份文件夹 ${backupBase} 失败：${mkdirResult.data}`, "log-error");
 					return false;
 				}
@@ -868,7 +874,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							command: buildWindowsScript(
 								`Copy-Item -Path '${escapePowerShellLiteral(removeSlash(ins.path).replace(/\//g, "\\"))}' -Destination '${escapePowerShellLiteral(
 									backupTarget.replace(/\//g, "\\")
-								)}' -Recurse -Force`
+								)}' -Recurse -Force -ErrorAction Stop`
 							),
 						});
 					} else {
@@ -881,6 +887,26 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 					}
 					if (copyResult.code !== 0) {
 						printInfoLog(`备份 ${ins.module} 失败（${removeSlash(ins.path)} → ${backupTarget}）：${copyResult.data}`, "log-error");
+						return false;
+					}
+					// 防呆：远端 exec 通道可能把 PowerShell 错误以 exit 0 返回，需校验目标目录是否真实生成
+					const verifyResult = await execRemote({
+						username: uName,
+						password: uPwd,
+						server: serverAddress,
+						retryCount: 1,
+						command:
+							serverInfo.os === 1
+								? buildWindowsScript(
+										`if (-not (Test-Path -LiteralPath '${escapePowerShellLiteral(backupTarget.replace(/\//g, "\\"))}')) { Write-Output 'BACKUP_TARGET_MISSING'; exit 1 }`
+									)
+								: `test -d '${escapePosixLiteral(backupTarget)}' || { echo BACKUP_TARGET_MISSING; exit 1; }`,
+					});
+					if (verifyResult.code !== 0 || String(verifyResult.data || "").includes("BACKUP_TARGET_MISSING")) {
+						printInfoLog(
+							`备份 ${ins.module} 失败（目标目录未生成：${backupTarget}）：${copyResult.data || verifyResult.data}`,
+							"log-error"
+						);
 						return false;
 					}
 					printInfoLog(
@@ -900,7 +926,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 					password: uPwd,
 					server: serverAddress,
 					command: buildWindowsScript(
-						`(Get-Item -LiteralPath '${escapePowerShellLiteral(backupBase.replace(/\//g, "\\"))}').LastWriteTime = Get-Date`
+						`(Get-Item -LiteralPath '${escapePowerShellLiteral(backupBase.replace(/\//g, "\\"))}' -ErrorAction Stop).LastWriteTime = Get-Date`
 					),
 				});
 			} else {
@@ -1428,7 +1454,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			? buildPowerShellEncodedCommand(
 					`Expand-Archive -Path '${escapePowerShellLiteral(params.remoteZipPath.replace(/\//g, "\\"))}' -DestinationPath '${escapePowerShellLiteral(
 						params.remoteDir.replace(/\//g, "\\")
-					)}' -Force`
+					)}' -Force -ErrorAction Stop`
 				)
 			: `unzip -o '${escapePosixLiteral(params.remoteZipPath)}' -d '${escapePosixLiteral(params.remoteDir)}'`;
 		printInfoLog(`正在服务端解压 ${zipName} 到 ${params.remoteDir} ...`);
@@ -1447,7 +1473,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 		// 清理服务端临时 zip（避免污染程序集暂存目录）
 		const deleteCommand = params.isWindows
 			? buildPowerShellEncodedCommand(
-					`Remove-Item -LiteralPath '${escapePowerShellLiteral(params.remoteZipPath.replace(/\//g, "\\"))}' -Force`
+					`Remove-Item -LiteralPath '${escapePowerShellLiteral(params.remoteZipPath.replace(/\//g, "\\"))}' -Force -ErrorAction Stop`
 				)
 			: `rm -f '${escapePosixLiteral(params.remoteZipPath)}'`;
 		const deleteResult = await execRemote({
@@ -1489,7 +1515,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				"    $n += (Get-ChildItem -LiteralPath $p -Force | Measure-Object).Count",
 				"    try { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop } catch { Write-Output ('CLEAR_FAILED ' + $_.Exception.Message); exit 1 }",
 				"  }",
-				"  New-Item -ItemType Directory -Force -Path $p | Out-Null",
+				"  New-Item -ItemType Directory -Force -Path $p -ErrorAction Stop | Out-Null",
 				"}",
 				"Write-Output ('CLEARED ' + $n)",
 			].join("\r\n");
@@ -1642,7 +1668,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 					const mkdirStartTime = Date.now();
 					const mkdirCommand = isWindows
 						? buildPowerShellEncodedCommand(
-								`New-Item -ItemType Directory -Force -Path '${escapePowerShellLiteral(stagingRoot)}' | Out-Null`
+								`New-Item -ItemType Directory -Force -Path '${escapePowerShellLiteral(stagingRoot)}' -ErrorAction Stop | Out-Null; if (-not (Test-Path -LiteralPath '${escapePowerShellLiteral(stagingRoot)}')) { Write-Output 'STAGING_ROOT_MISSING'; exit 1 }`
 							)
 						: `mkdir -p '${escapePosixLiteral(stagingRoot)}'`;
 					const mkdirResult = await execRemote({
@@ -1651,7 +1677,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 						server: serverAddress,
 						command: mkdirCommand,
 					});
-					if (mkdirResult.code !== 0) {
+					if (mkdirResult.code !== 0 || String(mkdirResult.data || "").includes("STAGING_ROOT_MISSING")) {
 						printInfoLog(`创建暂存目录失败：${mkdirResult.data}`, "log-error");
 						return false;
 					}
@@ -1886,7 +1912,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							username: serverInfo.account,
 							password: serverInfo.pwd,
 							server: serverAddress,
-							command: `sc query "${ins.identity}"`,
+							command: buildPowerShellEncodedCommand(`sc.exe query '${escapePowerShellLiteral(ins.identity)}'`),
 						});
 						const output = String(queryResult.data || "");
 						if (queryResult.code !== 0) {
@@ -1898,7 +1924,10 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							status = { statusText: "已停止", running: false };
 						} else {
 							status = { statusText: "未找到服务", running: null };
-							printInfoLog(`服务状态查询：${serverInfo.name} 未找到服务 ${ins.identity}`, "log-warning");
+							printInfoLog(
+								`服务状态查询：${serverInfo.name} 未找到服务 ${ins.identity}${output.trim() ? `（原始输出：${output.trim()}）` : ""}`,
+								"log-warning"
+							);
 						}
 					} else if (serverInfo.os === 2) {
 						printInfoLog(`查询服务状态：${serverInfo.name}（${serverAddress}，${displayOs(Number(serverInfo.os))}）docker inspect ${ins.identity}`);
@@ -1911,7 +1940,10 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 						const output = String(queryResult.data || "").trim();
 						if (queryResult.code !== 0 || !output) {
 							status = { statusText: "未找到容器", running: null };
-							printInfoLog(`服务状态查询：${serverInfo.name} 未找到容器 ${ins.identity}`, "log-warning");
+							printInfoLog(
+								`服务状态查询：${serverInfo.name} 未找到容器 ${ins.identity}${queryResult.data ? `：${queryResult.data}` : ""}`,
+								"log-warning"
+							);
 						} else if (output === "running") {
 							status = { statusText: "运行中", running: true };
 						} else if (output === "exited" || output === "dead") {
@@ -2109,6 +2141,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			const output = String(queryResult.data || "");
 			const serverRows = parseAssemblyOutput(output, serverInfo.name || "");
 			if (serverRows.length < 1) {
+				if (output.trim()) printInfoLog(`服务器[${serverInfo.name}]读取暂存路径原始输出：${output}`, "log-error");
 				errorMsg += `服务器[${serverInfo.name}]暂存路径为空或无子目录；`;
 				printInfoLog(`服务器[${serverInfo.name}]暂存路径为空或无子目录.`, "log-warning");
 				continue;
@@ -2301,8 +2334,12 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				printInfoLog(`服务器[${serverInfo.name}]读取程序集暂存路径失败：${queryResult.data}`, "log-error");
 				continue;
 			}
-			const serverMap = parseFileListOutput(String(queryResult.data || ""));
+			const serverOutput = String(queryResult.data || "");
+			const serverMap = parseFileListOutput(serverOutput);
 			printInfoLog(`服务器[${serverInfo.name}]共 ${serverMap.size} 个文件，开始逐模块比对...`);
+			if (serverMap.size < 1 && serverOutput.trim()) {
+				printInfoLog(`服务器[${serverInfo.name}]读取程序集暂存路径原始输出：${serverOutput}`, "log-error");
+			}
 
 			// 逐模块比对（仅核对会上传到该服务器的模块）
 			for (const module of modules) {
@@ -2476,7 +2513,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				const cmd = buildWindowsScript(
 					`Get-ChildItem -LiteralPath '${escapePowerShellLiteral(
 						backupBase.replace(/\//g, "\\")
-					)}' -Directory | Sort-Object Name -Descending | Select-Object -First 10 | ForEach-Object { $items = (Get-ChildItem -LiteralPath $_.FullName | ForEach-Object { $_.Name }) -join ','; Write-Output ($_.Name + '|' + $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') + '|' + $items) }`
+					)}' -Directory -ErrorAction Stop | Sort-Object Name -Descending | Select-Object -First 10 | ForEach-Object { $items = (Get-ChildItem -LiteralPath $_.FullName | ForEach-Object { $_.Name }) -join ','; Write-Output ($_.Name + '|' + $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') + '|' + $items) }`
 				);
 				queryResult = await execRemote({
 					username: serverInfo.account,
@@ -2498,11 +2535,15 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				printInfoLog(`服务器[${serverInfo.name}]读取服务备份路径失败：${queryResult.data}`, "log-error");
 				continue;
 			}
-			const lines = String(queryResult.data || "")
+			const backupOutput = String(queryResult.data || "");
+			const lines = backupOutput
 				.split("\n")
 				.map((l) => l.trim())
 				.filter((l) => l.includes("|"));
 			if (lines.length < 1) {
+				if (backupOutput.trim()) {
+					printInfoLog(`服务器[${serverInfo.name}]读取服务备份路径原始输出：${backupOutput}`, "log-error");
+				}
 				errorMsg += `服务器[${serverInfo.name}]服务备份路径为空或无备份文件夹；`;
 				printInfoLog(`服务器[${serverInfo.name}]服务备份路径为空或无备份文件夹.`, "log-warning");
 				continue;
@@ -2553,7 +2594,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				password: serverInfo.pwd,
 				server: serverAddress,
 				command: buildWindowsScript(
-					`Remove-Item -LiteralPath '${escapePowerShellLiteral(String(row.backupPath).replace(/\//g, "\\"))}' -Recurse -Force`
+					`Remove-Item -LiteralPath '${escapePowerShellLiteral(String(row.backupPath).replace(/\//g, "\\"))}' -Recurse -Force -ErrorAction Stop`
 				),
 			});
 		} else {
@@ -2662,8 +2703,9 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				server: serverAddress,
 				command: buildWindowsScript(
 					`if (-not (Test-Path -LiteralPath '${winBackupPath}')) { Write-Output 'BACKUP_NOT_FOUND'; exit 1 }`,
-					`if (-not (Test-Path -LiteralPath '${winServicePath}')) { New-Item -ItemType Directory -Force -Path '${winServicePath}' | Out-Null }`,
-					`Copy-Item -Path '${copyPattern}' -Destination '${winServicePath}'${recurseArg} -Force`
+					`if (-not (Test-Path -LiteralPath '${winServicePath}')) { New-Item -ItemType Directory -Force -Path '${winServicePath}' -ErrorAction Stop | Out-Null }`,
+					`Copy-Item -Path '${copyPattern}' -Destination '${winServicePath}'${recurseArg} -Force -ErrorAction Stop`,
+					`if (-not (Test-Path -LiteralPath '${winServicePath}')) { Write-Output 'RESTORE_TARGET_MISSING'; exit 1 }`
 				),
 			});
 		} else {
@@ -2677,7 +2719,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				command: `test -d '${params.backupPath}' || { echo 'BACKUP_NOT_FOUND'; exit 1; }; mkdir -p '${servicePath}'; ${findArgs}`,
 			});
 		}
-		if (copyResult.code !== 0) {
+		if (copyResult.code !== 0 || String(copyResult.data || "").includes("RESTORE_TARGET_MISSING")) {
 			printInfoLog(`恢复步骤 2/3 失败：${copyResult.data}`, "log-error");
 			if (hasService) {
 				printInfoLog(`服务已停止且未完成恢复，请检查备份文件夹后手动处理，或再次执行恢复.`, "log-warning");
@@ -2854,7 +2896,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							server: serverAddress,
 							command: buildWindowsScript(
 								`if (-not (Test-Path -LiteralPath '${winStagingModule}')) { Write-Output 'STAGING_NOT_FOUND'; exit 1 }`,
-								`Copy-Item -Path '${winStagingModule}\\*' -Destination '${winServicePath}' -Recurse -Force`
+								`Copy-Item -Path '${winStagingModule}\\*' -Destination '${winServicePath}' -Recurse -Force -ErrorAction Stop`
 							),
 						});
 					} else if (serverInfo.os === 2) {

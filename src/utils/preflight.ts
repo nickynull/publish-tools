@@ -4,6 +4,7 @@
 // 复用已有命令（exists / server_connection / execute_remote_command），
 // 不修改任何配置与服务器状态。
 import { cmdInvoke } from "@/utils/command";
+import { buildPowerShellEncodedCommand, escapePowerShellLiteral } from "@/composables/useStepPublish";
 
 // 预检项级别
 export type PreflightLevel = "ok" | "warn" | "error";
@@ -174,18 +175,18 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
                 const command =
                     server.os === 2
                         ? `docker inspect "${target.identity}"`
-                        : `sc query "${target.identity}"`;
+                        : buildPowerShellEncodedCommand(`sc.exe query '${escapePowerShellLiteral(target.identity)}'`);
                 const result = await cmdInvoke<string>("execute_remote_command", {
                     username: server.account,
                     password: server.pwd,
                     server: address,
                     command,
                 });
-                const output = String(result.data ?? "");
+                const output = String(result.data ?? "").trim();
                 const exists =
                     result.code === 0 &&
                     (server.os === 2
-                        ? !output.includes("No such object")
+                        ? output.startsWith("[") && output !== "[]" && !/No such object|Error:|permission denied/i.test(output)
                         : output.includes("SERVICE_NAME"));
                 items.push({
                     id: `service-${target.key}`,
@@ -193,7 +194,7 @@ export async function runPreflight(options: PreflightOptions): Promise<Preflight
                     level: exists ? "ok" : "warn",
                     detail: exists
                         ? "服务存在"
-                        : "未检测到该服务，发布时将无法启停。",
+                        : `未检测到该服务，发布时将无法启停。${output ? `（原始输出：${output.slice(0, 300)}）` : ""}`,
                 });
             })
         );

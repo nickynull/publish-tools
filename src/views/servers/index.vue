@@ -575,6 +575,8 @@ const onInvokeCommand = (row: RowServerType) => {
   ElMessageBox.prompt("请输入要执行的命令", "远程命令", {
     confirmButtonText: "执行",
     cancelButtonText: "取消",
+    inputType: "textarea",
+    customClass: "remote-command-dialog",
   })
     .then(async ({ value }) => {
       if (!value) {
@@ -594,7 +596,14 @@ const onInvokeCommand = (row: RowServerType) => {
       });
       loading.close();
       if (execRemoteCmdResult.code === 0) {
-        ElMessage.success("执行成功！");
+        const output = String(execRemoteCmdResult.data ?? "").trim();
+        if (output) {
+          ElMessageBox.alert(output, "执行成功", {
+            confirmButtonText: "知道了",
+          });
+        } else {
+          ElMessage.success("执行成功！");
+        }
         return;
       }
       ElMessageBox.alert(execRemoteCmdResult.data, "执行异常", {

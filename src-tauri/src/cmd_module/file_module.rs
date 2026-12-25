@@ -185,6 +185,7 @@ pub async fn server_connection(
 /// * `password` - 用户密码
 /// * `server` - 服务器地址
 /// * `command` - 执行的命令
+/// * `stdin_script` - 可选的 stdin 脚本，配合 /bin/sh -s 下发长命令
 ///
 /// # Returns
 /// * `Ok(true)` 成功
@@ -198,6 +199,7 @@ pub async fn execute_remote_command(
     command: &str,
     retry_count: Option<u32>,
     retry_interval_secs: Option<u64>,
+    stdin_script: Option<String>,
 ) -> Result<String, String> {
     let max_attempts = retry_count.unwrap_or(MAX_RETRIES).max(1);
     let delay = retry_interval_secs
@@ -208,7 +210,7 @@ pub async fn execute_remote_command(
 
     while attempts < max_attempts {
         check_cancelled()?;
-        match remote_command(username, password, server, command).await {
+        match remote_command(username, password, server, command, stdin_script.as_deref()).await {
             Ok(output) => return Ok(output),
             Err(e) => {
                 attempts += 1;
@@ -239,6 +241,7 @@ pub async fn execute_remote_command(
 /// * `password` - 用户密码
 /// * `server` - 服务器地址
 /// * `command` - 执行的命令
+/// * `stdin_script` - 可选的 stdin 脚本，配合 /bin/sh -s 下发长命令
 ///
 /// # Returns
 /// * `Ok(true)` 成功
@@ -248,6 +251,7 @@ async fn remote_command(
     password: &str,
     server: &str,
     command: &str,
+    stdin_script: Option<&str>,
 ) -> Result<String, String> {
     // 从连接池取（或新建）已认证的 SSH 会话
     let shared = ssh_pool::get_session(username, password, server)?;
@@ -265,6 +269,16 @@ async fn remote_command(
             channel
                 .exec(command)
                 .map_err(|_| "无法执行命令".to_string())?;
+
+            // 长命令经 stdin 传给 /bin/sh -s，绕开远端 exec 命令行长度截断
+            if let Some(script) = stdin_script {
+                channel
+                    .write_all(script.as_bytes())
+                    .map_err(|_| "无法写入远程命令输入".to_string())?;
+                channel
+                    .send_eof()
+                    .map_err(|_| "无法结束远程命令输入".to_string())?;
+            }
 
             let mut stdout_bytes = Vec::new();
             let mut stderr_bytes = Vec::new();
@@ -296,7 +310,13 @@ async fn remote_command(
     match channel_outcome {
         Ok((exit_status, stdout, stderr)) => {
             if exit_status == 0 {
-                Ok(stdout)
+                // PowerShell 的错误/CLIXML 多走 stderr 且自身仍以 0 退出，
+                // stdout 为空时回退返回 stderr，避免真实错误被静默丢弃
+                if stdout.trim().is_empty() {
+                    Ok(stderr)
+                } else {
+                    Ok(stdout)
+                }
             } else {
                 // 命令业务级失败：会话本身仍可继续复用，无需丢弃
                 Err(format!(

@@ -279,7 +279,7 @@ pub async fn discover_remote_windows_services(
 ) -> Result<Vec<DiscoveryItem>, String> {
     let cmd = r#"powershell -NoProfile -Command "Get-CimInstance Win32_Service | Select-Object Name,PathName | ConvertTo-Json -Compress""#;
     let out = crate::cmd_module::file_module::execute_remote_command(
-        app, &username, &password, &server, cmd, None, None,
+        app, &username, &password, &server, cmd, None, None, None,
     )
     .await
     .map_err(|e| format!("远端 Windows 服务查询失败: {e}"))?;
@@ -344,7 +344,7 @@ pub async fn discover_remote_docker_containers(
 ) -> Result<Vec<DiscoveryItem>, String> {
     let ps_cmd = "docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}'";
     let ps_out = crate::cmd_module::file_module::execute_remote_command(
-        app.clone(), &username, &password, &server, ps_cmd, None, None,
+        app.clone(), &username, &password, &server, ps_cmd, None, None, None,
     )
     .await
     .map_err(|e| format!("docker ps 失败（可能未安装 Docker）：{e}"))?;
@@ -387,6 +387,7 @@ pub async fn discover_remote_docker_containers(
             &password,
             &server,
             &inspect_cmd,
+            None,
             None,
             None,
         )

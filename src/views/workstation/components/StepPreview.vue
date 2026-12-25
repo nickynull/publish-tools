@@ -91,6 +91,7 @@ import { useServerDb } from "@/database/servers/index";
 import { useAppconfigDb } from "@/database/appconfig/index";
 import { formatDate } from "@/utils/formatTime";
 import { cmdInvoke } from "@/utils/command";
+import { buildPowerShellEncodedCommand, escapePowerShellLiteral } from "@/composables/useStepPublish";
 import {
   removeSlash,
   displayOs,
@@ -889,19 +890,19 @@ const executeRemotePublish = async (input: RemotePublishType) => {
             username,
             password: rawPwd,
             server: serverAddr,
-            command: `net stop "${cfg.serverIdentity}"`,
+            command: buildPowerShellEncodedCommand(`net.exe stop '${escapePowerShellLiteral(cfg.serverIdentity)}'`),
             ...getRetryArgs("service"),
           });
-          if (r.code !== 0) {
+          if (r.code !== 0 || /(?:FAILED\s+\d+|Access is denied|拒绝访问)/i.test(String(r.data || ""))) {
             const q = await cmdInvoke("execute_remote_command", {
               username,
               password: rawPwd,
               server: serverAddr,
-              command: `sc query "${cfg.serverIdentity}"`,
+              command: buildPowerShellEncodedCommand(`sc.exe query '${escapePowerShellLiteral(cfg.serverIdentity)}'`),
             });
             stopOk = String(q.data || "").includes("STOPPED");
             if (!stopOk)
-              pushLog(`${logPrefix} 停止失败：${r.data}`, "log-error");
+              pushLog(`${logPrefix} 停止失败：${r.data || q.data}`, "log-error");
           }
         } else if (osName === "Docker") {
           const r = await cmdInvoke("execute_remote_command", {
@@ -968,10 +969,10 @@ const executeRemotePublish = async (input: RemotePublishType) => {
             username,
             password: rawPwd,
             server: serverAddr,
-            command: `net start "${cfg.serverIdentity}"`,
+            command: buildPowerShellEncodedCommand(`net.exe start '${escapePowerShellLiteral(cfg.serverIdentity)}'`),
             ...getRetryArgs("service"),
           });
-          if (r.code !== 0) {
+          if (r.code !== 0 || /(?:FAILED\s+\d+|Access is denied|拒绝访问)/i.test(String(r.data || ""))) {
             pushLog(`${logPrefix} 启动失败：${r.data}`, "log-error");
             startOk = false;
           }

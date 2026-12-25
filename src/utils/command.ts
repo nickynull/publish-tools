@@ -1,14 +1,32 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { InvokeArgs } from "@tauri-apps/api/core";
 
+const REMOTE_STDIN_THRESHOLD = 200;
+
 /**
  * 调用Rust后台命令
  * @param cmd 命令(函数)名称
  * @param args 参数
  */
 export function cmdInvoke<T = any>(cmd: string, args?: InvokeArgs): Promise<DataResultType<T>> {
+    let invokeArgs = args;
+    if (
+        cmd === "execute_remote_command" &&
+        args &&
+        !(args instanceof ArrayBuffer) &&
+        !Array.isArray(args)
+    ) {
+        const namedArgs = args as Record<string, unknown>;
+        if (typeof namedArgs.command === "string") {
+            const command = namedArgs.command;
+            // 远端 SSH exec 通道对命令行约 240 字符截断，长命令改由 stdin 传给 /bin/sh -s
+            if (command.length > REMOTE_STDIN_THRESHOLD) {
+                invokeArgs = { ...namedArgs, command: "/bin/sh -s", stdinScript: `${command}\n` };
+            }
+        }
+    }
     return new Promise(resolve => {
-      invoke(cmd, args)
+      invoke(cmd, invokeArgs)
         .then((result: any) => {
           resolve({
             code: 0,

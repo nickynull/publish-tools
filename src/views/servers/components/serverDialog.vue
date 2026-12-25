@@ -105,10 +105,27 @@
                                         @click="addDefaultServerPath">
                                         <CirclePlus />
                                     </el-icon>
-                                    <el-button type="primary" plain size="small" :loading="discovering"
-                                        @click="onDiscoverServices">
-                                        识别服务
+                                    <el-tooltip :disabled="defaultServerPaths.length < 10"
+                                        content="服务路径组最高容量为 10 组，已满，请先删除部分组后再识别" placement="top">
+                                        <span>
+                                            <el-button type="primary" plain size="small" :loading="discovering"
+                                                :disabled="defaultServerPaths.length >= 10"
+                                                @click="onDiscoverServices">
+                                                识别服务
+                                            </el-button>
+                                        </span>
+                                    </el-tooltip>
+                                    <el-button v-if="discovering" type="danger" plain size="small"
+                                        :loading="stoppingDiscovery" @click="onStopDiscoverServices">
+                                        停止
                                     </el-button>
+                                    <span class="upload-path-tip">
+                                        最高容量 10 组（当前 {{ defaultServerPaths.length }} 组{{
+                                            defaultServerPaths.length >= 10 ? "，已达上限" : "" }}）
+                                    </span>
+                                    <span v-if="discovering && discoveryProgress" class="upload-path-tip">
+                                        {{ discoveryProgress }}
+                                    </span>
                                 </div>
                             </div>
                         </el-form-item>
@@ -148,6 +165,38 @@
                     <el-button @click="onCancel" size="default">取消</el-button>
                     <el-button type="primary" @click="submitValidate(serverDialogFormRef)" size="default">{{
                         state.dialog.submitTxt }}</el-button>
+                </span>
+            </template>
+        </el-dialog>
+        <el-dialog v-model="candidateDialog.show" title="选择要填入的服务" width="820px" append-to-body draggable>
+            <div class="candidate-tip">
+                识别到 {{ candidateDialog.total }} 个服务{{ candidateDialog.stopped ? "（已手动停止，仅含已识别结果）" : "" }}，候选
+                {{ candidateDialog.rows.length }} 个（当前显示 {{ filteredCandidates.length }} 个）；服务路径组最高容量
+                10 组，还可填 {{ candidateDialog.limit }} 组：已选 {{ candidateCheckedCount }}
+                组。确认后按勾选结果填入；直接关闭不修改现有服务组。
+            </div>
+            <div class="candidate-toolbar">
+                <el-input v-model="candidateSearch" class="candidate-search" clearable
+                    placeholder="搜索服务标识 / 服务类型 / 发布路径，空格分隔多个关键词" />
+                <el-button class="candidate-clear" :disabled="candidateCheckedCount === 0"
+                    @click="onClearCandidates">清除已选</el-button>
+            </div>
+            <el-table :data="filteredCandidates" height="360" size="small" border>
+                <el-table-column width="50" align="center">
+                    <template #default="{ row }">
+                        <el-checkbox :model-value="row.checked"
+                            :disabled="!row.checked && candidateCheckedCount >= candidateDialog.limit"
+                            @change="onToggleCandidate(row, $event)" />
+                    </template>
+                </el-table-column>
+                <el-table-column prop="serviceType" label="服务类型" width="130" />
+                <el-table-column prop="identity" label="服务标识" min-width="230" show-overflow-tooltip />
+                <el-table-column prop="path" label="发布路径" min-width="300" show-overflow-tooltip />
+            </el-table>
+            <template #footer>
+                <span class="dialog-footer">
+                    <el-button @click="candidateDialog.show = false" size="default">关闭</el-button>
+                    <el-button type="primary" @click="onConfirmCandidates" size="default">按勾选回填</el-button>
                 </span>
             </template>
         </el-dialog>
@@ -237,8 +286,16 @@ const updateUploadPath = (index: number, value: string) => {
 };
 
 // 服务发现（复用服务发现能力，仅追加不覆盖已有组）
-const { loadPrefixes, scanRemote, error: discoveryError } = useServiceDiscovery();
+const { loadPrefixes, scanRemote, error: discoveryError, progress: discoveryProgress, stopped: discoveryStopped } = useServiceDiscovery();
 const discovering = ref(false);
+const stoppingDiscovery = ref(false);
+
+// 停止识别服务：置位后端独立取消标记，当前前缀查询会立即结束并返回已识别结果
+const onStopDiscoverServices = async () => {
+    if (!discovering.value || stoppingDiscovery.value) return;
+    stoppingDiscovery.value = true;
+    await cmdInvoke("cancel_service_discovery", { cancel: true });
+};
 
 // 按服务名/显示名推断服务类型（先专后泛，避免 WpfClient 被 WebClient 命中）
 const inferServiceType = (serviceName: string, displayName: string) => {
@@ -251,14 +308,66 @@ const inferServiceType = (serviceName: string, displayName: string) => {
     return null;
 };
 
-// 识别服务：扫描远端服务并追加到服务路径组（原有组不动，重复的跳过）
+// 服务路径组上限
+const SERVER_PATH_GROUP_LIMIT = 10;
+
+// 候选弹窗：识别结果统一在此勾选后回填，不再自动填入
+type DiscoverCandidateRow = {
+    key: string;
+    serviceType: string | null;
+    identity: string;
+    path: string;
+    checked: boolean;
+};
+const candidateDialog = reactive({
+    show: false,
+    stopped: false,
+    total: 0,
+    // 剩余可填名额（最高 10 组 - 现有组数）
+    limit: 0,
+    rows: [] as DiscoverCandidateRow[],
+});
+const candidateCheckedCount = computed(() => candidateDialog.rows.filter((row) => row.checked).length);
+// 候选框搜索：按空格拆词，逐词在「服务类型 + 服务标识 + 发布路径」中模糊匹配（忽略大小写）
+const candidateSearch = ref("");
+const filteredCandidates = computed(() => {
+    const keywords = candidateSearch.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (keywords.length === 0) return candidateDialog.rows;
+    return candidateDialog.rows.filter((row) => {
+        const text = `${row.serviceType ?? ""} ${row.identity} ${row.path}`.toLowerCase();
+        return keywords.every((keyword) => text.includes(keyword));
+    });
+});
+const onToggleCandidate = (row: DiscoverCandidateRow, checked: any) => {
+    if (!!checked && candidateCheckedCount.value >= candidateDialog.limit) {
+        ElMessage.warning(
+            `最多还可填入 ${candidateDialog.limit} 组（最高容量 ${SERVER_PATH_GROUP_LIMIT} 组），请先取消其它勾选`
+        );
+        return;
+    }
+    row.checked = !!checked;
+};
+// 清除已选：全部候选（含被搜索过滤掉的）取消勾选
+const onClearCandidates = () => {
+    for (const row of candidateDialog.rows) row.checked = false;
+};
+
+// 识别服务：扫描远端服务，识别结果统一弹窗勾选后填入（原有组不动，重复的跳过）
 const onDiscoverServices = async () => {
     if (discovering.value) return;
+    // 已满 10 组时禁止识别（按钮同时置灰），明确告知容量上限
+    if (defaultServerPaths.value.length >= SERVER_PATH_GROUP_LIMIT) {
+        ElMessage.warning(
+            `服务路径组最高容量为 ${SERVER_PATH_GROUP_LIMIT} 组，已达上限，请先删除部分组后再识别`
+        );
+        return;
+    }
     if (!state.ruleForm.ip || !state.ruleForm.account || !state.ruleForm.pwd) {
         ElMessage.warning("请先填写 IP、账号、密码，再进行服务识别！");
         return;
     }
     discovering.value = true;
+    stoppingDiscovery.value = false;
     try {
         await loadPrefixes();
         const items = await scanRemote({
@@ -268,47 +377,80 @@ const onDiscoverServices = async () => {
             pwd: String(state.ruleForm.pwd),
             os: Number(state.ruleForm.os),
         });
+        const stopped = discoveryStopped.value;
         if (discoveryError.value) {
             ElMessage.error(`服务识别失败：${discoveryError.value}`);
             return;
         }
         if (!items || items.length < 1) {
-            ElMessage.info("未识别到匹配前缀的服务，可在服务发现设置中调整服务名前缀后重试");
+            ElMessage.info(
+                stopped
+                    ? "已手动停止，未识别到匹配前缀的服务"
+                    : "未识别到匹配前缀的服务，可在服务发现设置中调整服务名前缀后重试"
+            );
             return;
         }
-        // 仅追加：与现有组 identity 重复的跳过，识别结果内部也去重
+        const capacity = Math.max(0, SERVER_PATH_GROUP_LIMIT - defaultServerPaths.value.length);
+        // 候选 = 排除已配置组与本次识别内部重复项后的全部服务（保留扫描顺序，默认全部不勾选）
         const existingKeys = new Set(
             defaultServerPaths.value
                 .map((group) => (group.identity ?? "").trim().toLowerCase())
                 .filter((key) => key !== "")
         );
         const seenKeys = new Set<string>();
-        let appended = 0;
-        let skipped = 0;
+        const candidates: DiscoverCandidateRow[] = [];
         for (const item of items) {
             const identity = (item.serviceName ?? "").trim();
             if (!identity) continue;
             const key = identity.toLowerCase();
-            if (seenKeys.has(key) || existingKeys.has(key) || defaultServerPaths.value.length >= 10) {
-                skipped++;
-                continue;
-            }
+            if (existingKeys.has(key) || seenKeys.has(key)) continue;
             seenKeys.add(key);
-            defaultServerPaths.value.push({
+            candidates.push({
+                key,
                 serviceType: inferServiceType(item.serviceName ?? "", item.displayName ?? ""),
                 identity,
                 path: item.suggestedPublishPath ?? "",
+                checked: false,
             });
-            appended++;
         }
-        ElMessage.success(
-            `识别到 ${items.length} 个服务：新增 ${appended} 组，跳过 ${skipped} 组（已存在或超出上限），请确认后保存`
-        );
+        if (candidates.length === 0) {
+            ElMessage.info(`识别到 ${items.length} 个服务，均已在服务路径组中，无需追加`);
+            return;
+        }
+        // 统一弹窗勾选，不自动填入任何服务
+        candidateDialog.stopped = stopped;
+        candidateDialog.total = items.length;
+        candidateDialog.limit = capacity;
+        candidateDialog.rows = candidates;
+        candidateSearch.value = "";
+        candidateDialog.show = true;
     } catch (e: any) {
         ElMessage.error("服务识别出错：" + (e?.message ?? String(e)));
     } finally {
         discovering.value = false;
+        stoppingDiscovery.value = false;
     }
+};
+
+// 候选框确认：按勾选结果填入（原有组与扫描前已填内容不变）
+const onConfirmCandidates = () => {
+    const picked = candidateDialog.rows.filter((row) => row.checked);
+    if (picked.length === 0) {
+        candidateDialog.show = false;
+        candidateSearch.value = "";
+        ElMessage.info("未勾选任何服务，未修改服务路径组");
+        return;
+    }
+    for (const row of picked) {
+        defaultServerPaths.value.push({
+            serviceType: row.serviceType,
+            identity: row.identity,
+            path: row.path,
+        });
+    }
+    candidateDialog.show = false;
+    candidateSearch.value = "";
+    ElMessage.success(`已按勾选填入 ${picked.length} 组服务路径，请确认后保存`);
 };
 
 // 文件管理路径比较键（去空白、去尾部斜杠、忽略大小写，用于去重）
@@ -446,6 +588,10 @@ const openDialog = async (type: string, row: RowServerType) => {
     if (!Array.isArray(state.ruleForm.uploadPaths)) state.ruleForm.uploadPaths = [];
     state.dialog.editId = null;
     state.dialog.type = "add";
+    candidateDialog.show = false;
+    candidateDialog.stopped = false;
+    candidateDialog.rows = [];
+    candidateSearch.value = "";
     /* End: 重置表单内容 */
     await getProjectList();
     nextTick(() => {
@@ -567,6 +713,24 @@ defineExpose({
 .upload-path-tip {
     font-size: 12px;
     color: var(--el-text-color-secondary);
+}
+
+.candidate-tip {
+    margin-bottom: 10px;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--el-text-color-secondary);
+}
+
+.candidate-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.candidate-search {
+    flex: 1;
 }
 
 .default-server-path-item {

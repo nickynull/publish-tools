@@ -1,7 +1,7 @@
 use crate::cmd_module::cancel::{
     check_cancelled, check_file_cancelled, check_remote_cmd_cancelled, is_cancelled,
-    is_file_cancelled, sleep_with_cancel, sleep_with_file_cancel, CANCELLED_MSG,
-    FILE_OP_CANCELLED_MSG,
+    is_file_cancelled, is_remote_cmd_cancelled, sleep_with_cancel, sleep_with_file_cancel,
+    CANCELLED_MSG, FILE_OP_CANCELLED_MSG,
 };
 use crate::cmd_module::ssh_pool;
 use crate::utils::compression::{
@@ -206,8 +206,15 @@ pub async fn execute_remote_command(
 ) -> Result<String, String> {
     if cancellable.unwrap_or(false) {
         check_remote_cmd_cancelled()?;
-        return remote_command_cancellable(username, password, server, command, stdin_script.as_deref())
-            .await;
+        return remote_command_cancellable(
+            username,
+            password,
+            server,
+            command,
+            stdin_script.as_deref(),
+            is_remote_cmd_cancelled,
+        )
+        .await;
     }
 
     let max_attempts = retry_count.unwrap_or(MAX_RETRIES).max(1);
@@ -342,83 +349,96 @@ async fn remote_command(
     }
 }
 
-/// 可提前终止的远程命令执行（服务器管理「执行命令」入口专用）
+/// 可提前终止的远程命令执行（服务器管理「执行命令」与服务发现共用）
 ///
-/// 使用独立 SSH 会话并设非阻塞，轮询读取输出并在每轮检查 `REMOTE_CMD_CANCEL`。
+/// 使用独立 SSH 会话并设非阻塞，轮询读取输出并在每轮检查 `is_cancelled`。
 /// 一旦取消即提前返回 Err(CANCELLED_MSG)，channel/session 随函数退出关闭，
 /// SSH 服务端随之结束远端命令；不触碰连接池共享会话。
-async fn remote_command_cancellable(
+pub(crate) async fn remote_command_cancellable(
     username: &str,
     password: &str,
     server: &str,
     command: &str,
     stdin_script: Option<&str>,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     let sess = ssh_pool::connect_session(username, password, server)?;
     let mut channel = sess
         .channel_session()
-        .map_err(|_| "无法打开远程命令通道".to_string())?;
-    println!("执行远程命令(可终止): {}", command);
+        .map_err(|e| format!("无法打开远程命令通道: {}", e))?;
     channel
         .exec(command)
-        .map_err(|_| "无法执行命令".to_string())?;
+        .map_err(|e| format!("无法执行命令: {}", e))?;
 
     if let Some(script) = stdin_script {
         channel
             .write_all(script.as_bytes())
-            .map_err(|_| "无法写入远程命令输入".to_string())?;
+            .map_err(|e| format!("无法写入远程命令输入: {}", e))?;
         channel
             .send_eof()
-            .map_err(|_| "无法结束远程命令输入".to_string())?;
+            .map_err(|e| format!("无法结束远程命令输入: {}", e))?;
     }
 
-    // 非阻塞轮询：读顺序与原 remote_command 一致（先 stdout 再 stderr），
-    // 避免改变 PowerShell CLIXML / 错误回退 stderr 的既有行为。
+    // 非阻塞轮询：同一轮交替读取 stdout 与 stderr，避免进度/错误（CLIXML）
+    // 把 stderr 写满通道窗口导致服务端阻塞、stdout 永不 EOF（先读完 stdout 再读 stderr 会死锁）。
     sess.set_blocking(false);
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut stdout_open = true;
+    let mut stderr_open = true;
 
-    loop {
-        check_remote_cmd_cancelled()?;
-        match channel.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => stdout_bytes.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+    while stdout_open || stderr_open {
+        if is_cancelled() {
+            return Err(CANCELLED_MSG.to_string());
+        }
+        let mut progressed = false;
+        if stdout_open {
+            match channel.read(&mut buf) {
+                Ok(0) => stdout_open = false,
+                Ok(n) => {
+                    stdout_bytes.extend_from_slice(&buf[..n]);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("无法读取命令输出: {}", e)),
             }
-            Err(e) => return Err(format!("无法读取命令输出: {}", e)),
+        }
+        if stderr_open {
+            match channel.stderr().read(&mut buf) {
+                Ok(0) => stderr_open = false,
+                Ok(n) => {
+                    stderr_bytes.extend_from_slice(&buf[..n]);
+                    progressed = true;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("无法读取命令错误输出: {}", e)),
+            }
+        }
+        if !progressed {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     loop {
-        check_remote_cmd_cancelled()?;
-        match channel.stderr().read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => stderr_bytes.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => return Err(format!("无法读取命令错误输出: {}", e)),
+        if is_cancelled() {
+            return Err(CANCELLED_MSG.to_string());
         }
-    }
-
-    loop {
-        check_remote_cmd_cancelled()?;
         match channel.wait_close() {
             Ok(()) => break,
             Err(e) => {
+                let detail = e.to_string();
                 if std::io::Error::from(e).kind() == ErrorKind::WouldBlock {
                     std::thread::sleep(Duration::from_millis(50));
                 } else {
-                    return Err("无法关闭命令通道".to_string());
+                    return Err(format!("无法关闭命令通道: {}", detail));
                 }
             }
         }
     }
     let exit_status = channel
         .exit_status()
-        .map_err(|_| "无法获取命令退出状态".to_string())?;
+        .map_err(|e| format!("无法获取命令退出状态: {}", e))?;
 
     let stdout = sanitize_clixml(&smart_decode_bytes(&stdout_bytes));
     let stderr = sanitize_clixml(&smart_decode_bytes(&stderr_bytes));

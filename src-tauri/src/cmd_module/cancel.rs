@@ -26,6 +26,11 @@ static FILE_OP_CANCEL: AtomicBool = AtomicBool::new(false);
 /// 与发布停止、文件管理终止均分开，避免手动执行命令时误停其它任务。
 static REMOTE_CMD_CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// 服务发现（识别服务）独立取消标记
+///
+/// 与发布停止、文件管理终止、远程命令终止均分开，避免识别服务停止时误停其它任务。
+static SERVICE_DISCOVERY_CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// 已取消时的标准错误文案（前端日志据此识别为主动停止）
 pub const CANCELLED_MSG: &str = "已手动停止";
 
@@ -58,6 +63,16 @@ pub fn check_remote_cmd_cancelled() -> Result<(), String> {
         return Err(CANCELLED_MSG.to_string());
     }
     Ok(())
+}
+
+/// 置位/复位服务发现取消标记
+pub fn set_service_discovery_cancel(cancel: bool) {
+    SERVICE_DISCOVERY_CANCEL.store(cancel, Ordering::SeqCst);
+}
+
+/// 服务发现是否已请求停止
+pub fn is_service_discovery_cancelled() -> bool {
+    SERVICE_DISCOVERY_CANCEL.load(Ordering::SeqCst)
 }
 
 /// 置位/复位取消标记
@@ -130,5 +145,12 @@ pub fn set_file_op_cancel(cancel: bool) -> Result<(), String> {
 #[tauri::command]
 pub fn cancel_remote_command(cancel: bool) -> Result<(), String> {
     set_remote_cmd_cancel(cancel);
+    Ok(())
+}
+
+/// 设置服务发现取消标记（前端服务器修改弹窗「识别服务」停止按钮调用）
+#[tauri::command]
+pub fn cancel_service_discovery(cancel: bool) -> Result<(), String> {
+    set_service_discovery_cancel(cancel);
     Ok(())
 }

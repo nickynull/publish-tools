@@ -28,6 +28,39 @@ pub struct DiscoveryItem {
     pub image: Option<String>,
 }
 
+/// 服务发现扫描结果：条目 + 是否被手动停止（停止时保留已识别条目）
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryScanResult {
+    pub items: Vec<DiscoveryItem>,
+    pub cancelled: bool,
+}
+
+/// 服务发现进度事件名（前端据此显示当前扫描前缀/容器）
+const DISCOVERY_PROGRESS_EVENT: &str = "service-discovery-progress";
+
+/// 向前端推送服务发现进度
+fn emit_discovery_progress(
+    app: &tauri::AppHandle,
+    stage: &str,
+    index: usize,
+    total: usize,
+    label: &str,
+    found: usize,
+) {
+    use tauri::Emitter;
+    let _ = app.emit(
+        DISCOVERY_PROGRESS_EVENT,
+        serde_json::json!({
+            "stage": stage,
+            "index": index,
+            "total": total,
+            "label": label,
+            "found": found,
+        }),
+    );
+}
+
 /// 大小写不敏感的前缀匹配
 ///
 /// 若 `prefixes` 中任一项是 `name` 的前缀（忽略大小写），返回 true。
@@ -265,10 +298,46 @@ struct RemoteWinServiceRaw {
     path_name: Option<String>,
 }
 
+/// 解析 PowerShell `ConvertTo-Json -Compress` 输出（单对象/数组/空）
+fn parse_remote_win_services(out: &str) -> Result<Vec<RemoteWinServiceRaw>, String> {
+    let trimmed = out.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(vec![]);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))?;
+    if value.is_array() {
+        serde_json::from_value(value).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))
+    } else if value.is_object() {
+        let one: RemoteWinServiceRaw =
+            serde_json::from_value(value).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))?;
+        Ok(vec![one])
+    } else {
+        Err("远端返回的服务 JSON 格式异常".to_string())
+    }
+}
+
+/// 远端服务条目转前端发现项
+fn remote_win_service_to_item(svc: RemoteWinServiceRaw) -> DiscoveryItem {
+    let raw = svc.path_name.unwrap_or_default();
+    let suggested = extract_real_path(&raw);
+    DiscoveryItem {
+        service_name: svc.name.clone(),
+        display_name: svc.name,
+        raw_path: raw,
+        suggested_publish_path: suggested,
+        source: "win32".to_string(),
+        container_id: None,
+        mounts: None,
+        image: None,
+    }
+}
+
 /// 远端 Windows 服务发现（Tauri 命令）
 ///
-/// 通过 `file_module::execute_remote_command`（含重试与 GBK/UTF-8 解码）执行
-/// PowerShell `Get-CimInstance Win32_Service`，解析后过滤前缀并清洗路径。
+/// 单次执行 PowerShell 全量查询 `Get-CimInstance Win32_Service`，解析后按配置前缀
+/// 精确过滤并去重。走 `remote_command_cancellable` 独立非阻塞会话：全程可点【停止】
+/// 立即返回 `cancelled=true`，且不受连接池 30s 读超时限制。
 #[tauri::command]
 pub async fn discover_remote_windows_services(
     app: tauri::AppHandle,
@@ -276,53 +345,57 @@ pub async fn discover_remote_windows_services(
     password: String,
     server: String,
     prefixes: Vec<String>,
-) -> Result<Vec<DiscoveryItem>, String> {
-    let cmd = r#"powershell -NoProfile -Command "Get-CimInstance Win32_Service | Select-Object Name,PathName | ConvertTo-Json -Compress""#;
-    let out = crate::cmd_module::file_module::execute_remote_command(
-        app, &username, &password, &server, cmd, None, None, None, None,
+) -> Result<DiscoveryScanResult, String> {
+    if crate::cmd_module::cancel::is_service_discovery_cancelled() {
+        return Ok(DiscoveryScanResult {
+            items: vec![],
+            cancelled: true,
+        });
+    }
+    emit_discovery_progress(&app, "windows", 1, 1, "全部服务", 0);
+
+    // 末尾必须带换行：PowerShell 5.1 用 `-Command -` 读 stdin 时不会执行没有换行结尾的最后一行
+    let script =
+        "Get-CimInstance Win32_Service | Select-Object Name,PathName | ConvertTo-Json -Compress\n";
+    // 脚本走 stdin 传入（-Command - 从标准输入读脚本）：命令行只含 `-Command -`，
+    // 不含引号、管道和长参数，避免远端 sshd/sh 改写引号或截断命令行参数。
+    let cmd = "powershell -NoProfile -NonInteractive -Command -";
+    let out = match crate::cmd_module::file_module::remote_command_cancellable(
+        &username,
+        &password,
+        &server,
+        cmd,
+        Some(script),
+        crate::cmd_module::cancel::is_service_discovery_cancelled,
     )
     .await
-    .map_err(|e| format!("远端 Windows 服务查询失败: {e}"))?;
-
-    let trimmed = out.trim();
-    if trimmed.is_empty() || trimmed == "null" {
-        return Ok(vec![]);
-    }
-
-    let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))?;
-
-    // PowerShell 单对象时返回 object，多对象时返回 array，统一为 vec
-    let arr: Vec<RemoteWinServiceRaw> = if value.is_array() {
-        serde_json::from_value(value).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))?
-    } else if value.is_object() {
-        let one: RemoteWinServiceRaw =
-            serde_json::from_value(value).map_err(|e| format!("解析远端服务 JSON 失败: {e}"))?;
-        vec![one]
-    } else {
-        return Err("远端返回的服务 JSON 格式异常".to_string());
+    {
+        Ok(out) => out,
+        Err(e) if e == crate::cmd_module::cancel::CANCELLED_MSG => {
+            return Ok(DiscoveryScanResult {
+                items: vec![],
+                cancelled: true,
+            });
+        }
+        Err(e) => return Err(format!("远端 Windows 服务查询失败: {e}")),
     };
 
+    let arr = parse_remote_win_services(&out)?;
+    let mut seen_names = std::collections::HashSet::new();
     let mut items = Vec::new();
     for svc in arr {
         if !matches_prefix(&svc.name, &prefixes) {
             continue;
         }
-        let raw = svc.path_name.unwrap_or_default();
-        let suggested = extract_real_path(&raw);
-        items.push(DiscoveryItem {
-            service_name: svc.name.clone(),
-            display_name: svc.name.clone(),
-            raw_path: raw,
-            suggested_publish_path: suggested,
-            source: "win32".to_string(),
-            container_id: None,
-            mounts: None,
-            image: None,
-        });
+        if seen_names.insert(svc.name.to_lowercase()) {
+            items.push(remote_win_service_to_item(svc));
+        }
     }
 
-    Ok(items)
+    Ok(DiscoveryScanResult {
+        items,
+        cancelled: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -341,13 +414,33 @@ pub async fn discover_remote_docker_containers(
     password: String,
     server: String,
     prefixes: Vec<String>,
-) -> Result<Vec<DiscoveryItem>, String> {
+) -> Result<DiscoveryScanResult, String> {
+    if crate::cmd_module::cancel::is_service_discovery_cancelled() {
+        return Ok(DiscoveryScanResult {
+            items: vec![],
+            cancelled: true,
+        });
+    }
     let ps_cmd = "docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}'";
-    let ps_out = crate::cmd_module::file_module::execute_remote_command(
-        app.clone(), &username, &password, &server, ps_cmd, None, None, None, None,
+    let ps_out = match crate::cmd_module::file_module::remote_command_cancellable(
+        &username,
+        &password,
+        &server,
+        ps_cmd,
+        None,
+        crate::cmd_module::cancel::is_service_discovery_cancelled,
     )
     .await
-    .map_err(|e| format!("docker ps 失败（可能未安装 Docker）：{e}"))?;
+    {
+        Ok(out) => out,
+        Err(e) if e == crate::cmd_module::cancel::CANCELLED_MSG => {
+            return Ok(DiscoveryScanResult {
+                items: vec![],
+                cancelled: true,
+            });
+        }
+        Err(e) => return Err(format!("docker ps 失败（可能未安装 Docker）：{e}")),
+    };
 
     let mut candidates: Vec<(String, String, String)> = Vec::new();
     for line in ps_out.lines() {
@@ -371,29 +464,43 @@ pub async fn discover_remote_docker_containers(
     }
 
     if candidates.is_empty() {
-        return Ok(vec![]);
+        return Ok(DiscoveryScanResult {
+            items: vec![],
+            cancelled: false,
+        });
     }
 
     let mut items = Vec::new();
-    for (id, names, image) in candidates {
+    let mut cancelled = false;
+    let total = candidates.len();
+    for (idx, (id, names, image)) in candidates.into_iter().enumerate() {
+        if crate::cmd_module::cancel::is_service_discovery_cancelled() {
+            cancelled = true;
+            break;
+        }
+        emit_discovery_progress(&app, "docker", idx + 1, total, &names, items.len());
         // 单个容器 inspect，避免批量命令在远端因引号转义出错
         let inspect_cmd = format!(
             "docker inspect --format '{{{{json .Mounts}}}}|{{{{.Config.WorkingDir}}}}' {}",
             id
         );
-        let inspect_out = crate::cmd_module::file_module::execute_remote_command(
-            app.clone(),
+        let inspect_out = match crate::cmd_module::file_module::remote_command_cancellable(
             &username,
             &password,
             &server,
             &inspect_cmd,
             None,
-            None,
-            None,
-            None,
+            crate::cmd_module::cancel::is_service_discovery_cancelled,
         )
         .await
-        .unwrap_or_default();
+        {
+            Ok(out) => out,
+            Err(e) if e == crate::cmd_module::cancel::CANCELLED_MSG => {
+                cancelled = true;
+                break;
+            }
+            Err(_) => String::new(),
+        };
 
         let trimmed = inspect_out.trim();
         // 形如 '[{"Source":"/data/...","Destination":"/app"}]|/app'
@@ -427,7 +534,7 @@ pub async fn discover_remote_docker_containers(
         });
     }
 
-    Ok(items)
+    Ok(DiscoveryScanResult { items, cancelled })
 }
 
 /// 从容器挂载中挑选最可能是「发布目录」的挂载

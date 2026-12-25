@@ -25,3 +25,9 @@ declare type DiscoveryItem = {
   mounts?: DiscoveryMount[];
   image?: string;
 };
+
+// 服务发现扫描结果（cancelled=true 表示被手动停止，items 为已识别条目）
+declare type DiscoveryScanResult = {
+  items: DiscoveryItem[];
+  cancelled: boolean;
+};

@@ -258,6 +258,7 @@ fn main() {
             cancel::set_publish_cancel,
             cancel::set_file_op_cancel,
             cancel::cancel_remote_command,
+            cancel::cancel_service_discovery,
             upload_module::sync_dir_to_server,
             upload_module::cancel_sync_upload,
             discovery_module::discover_local_services,

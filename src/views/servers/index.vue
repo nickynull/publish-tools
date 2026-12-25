@@ -262,6 +262,24 @@
         </div>
       </template>
     </el-drawer>
+
+    <!-- 远程命令执行状态条：非模态，执行期间界面仍可操作 -->
+    <div v-if="remoteCmdState.running" class="remote-cmd-bar">
+      <el-icon class="is-loading remote-cmd-bar__icon"><ele-Loading /></el-icon>
+      <div class="remote-cmd-bar__body">
+        <div class="remote-cmd-bar__title">正在执行命令：{{ remoteCmdState.serverName }}</div>
+        <div class="remote-cmd-bar__desc">{{ remoteCmdState.commandSummary }}</div>
+      </div>
+      <el-button
+        size="small"
+        type="danger"
+        plain
+        :loading="remoteCmdState.terminating"
+        @click="onTerminateRemoteCmd"
+      >
+        终止执行
+      </el-button>
+    </div>
   </div>
 </template>
 
@@ -570,8 +588,28 @@ const onCopyServer = async (row: RowServerType) => {
   }
 };
 
+// 远程命令执行状态（非模态浮动条，执行期间界面仍可操作）
+const remoteCmdState = reactive({
+  running: false,
+  terminating: false,
+  serverName: "",
+  commandSummary: "",
+});
+
+// 人工提前终止正在执行的远程命令
+const onTerminateRemoteCmd = async () => {
+  if (!remoteCmdState.running || remoteCmdState.terminating) return;
+  remoteCmdState.terminating = true;
+  remoteCmdState.commandSummary = "正在终止远端命令…";
+  await cmdInvoke("cancel_remote_command", { cancel: true });
+};
+
 // 执行命令
 const onInvokeCommand = (row: RowServerType) => {
+  if (remoteCmdState.running) {
+    ElMessage.warning("已有命令正在执行，请先等待完成或点击「终止执行」");
+    return;
+  }
   ElMessageBox.prompt("请输入要执行的命令", "远程命令", {
     confirmButtonText: "执行",
     cancelButtonText: "取消",
@@ -583,18 +621,36 @@ const onInvokeCommand = (row: RowServerType) => {
         ElMessage.info("未输入要执行的命令，已自动取消！");
         return false;
       }
-      const loading = ElLoading.service({
-        lock: true,
-        text: "正在执行命令，请稍等...",
-        background: "rgba(0, 0, 0, 0)",
-      });
-      const execRemoteCmdResult = await cmdInvoke("execute_remote_command", {
-        username: row.account,
-        password: row.pwd,
-        server: `${row.ip}:${row.port}`,
-        command: value,
-      });
-      loading.close();
+      const commandText = value.trim().replace(/\s+/g, " ");
+      remoteCmdState.serverName = `${row.name} (${row.ip})`;
+      remoteCmdState.commandSummary =
+        commandText.length > 80 ? `${commandText.slice(0, 80)}…` : commandText;
+      remoteCmdState.running = true;
+      remoteCmdState.terminating = false;
+      let terminated = false;
+      let execRemoteCmdResult: DataResultType<string> | undefined;
+      try {
+        // 复位独立取消标记，避免上一次终止的残留影响本次执行
+        await cmdInvoke("cancel_remote_command", { cancel: false });
+        execRemoteCmdResult = await cmdInvoke<string>("execute_remote_command", {
+          username: row.account,
+          password: row.pwd,
+          server: `${row.ip}:${row.port}`,
+          command: value,
+          cancellable: true,
+          retryCount: 1,
+        });
+      } finally {
+        terminated = remoteCmdState.terminating;
+        remoteCmdState.running = false;
+        remoteCmdState.terminating = false;
+        await cmdInvoke("cancel_remote_command", { cancel: false });
+      }
+      if (terminated) {
+        ElMessage.info("已手动停止");
+        return false;
+      }
+      if (!execRemoteCmdResult) return false;
       if (execRemoteCmdResult.code === 0) {
         const output = String(execRemoteCmdResult.data ?? "").trim();
         if (output) {
@@ -964,6 +1020,44 @@ onMounted(async () => {
   .log-dropdown {
     margin-left: 12px;
     vertical-align: middle;
+  }
+}
+.remote-cmd-bar {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 1900;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 420px;
+  max-width: calc(100vw - 48px);
+  padding: 12px 16px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 8px;
+  background: var(--el-bg-color-overlay);
+  box-shadow: var(--el-box-shadow-light);
+  color: var(--el-text-color-primary);
+  .remote-cmd-bar__icon {
+    flex-shrink: 0;
+    font-size: 20px;
+    color: var(--el-color-primary);
+  }
+  .remote-cmd-bar__body {
+    flex: 1;
+    min-width: 0;
+  }
+  .remote-cmd-bar__title {
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .remote-cmd-bar__desc {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 </style>

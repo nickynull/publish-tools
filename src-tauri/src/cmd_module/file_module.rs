@@ -1,6 +1,7 @@
 use crate::cmd_module::cancel::{
-    check_cancelled, check_file_cancelled, is_cancelled, is_file_cancelled, sleep_with_cancel,
-    sleep_with_file_cancel, CANCELLED_MSG, FILE_OP_CANCELLED_MSG,
+    check_cancelled, check_file_cancelled, check_remote_cmd_cancelled, is_cancelled,
+    is_file_cancelled, sleep_with_cancel, sleep_with_file_cancel, CANCELLED_MSG,
+    FILE_OP_CANCELLED_MSG,
 };
 use crate::cmd_module::ssh_pool;
 use crate::utils::compression::{
@@ -186,6 +187,7 @@ pub async fn server_connection(
 /// * `server` - 服务器地址
 /// * `command` - 执行的命令
 /// * `stdin_script` - 可选的 stdin 脚本，配合 /bin/sh -s 下发长命令
+/// * `cancellable` - 为 true 时走独立非阻塞会话，可被 `cancel_remote_command` 提前终止（不重试）
 ///
 /// # Returns
 /// * `Ok(true)` 成功
@@ -200,7 +202,14 @@ pub async fn execute_remote_command(
     retry_count: Option<u32>,
     retry_interval_secs: Option<u64>,
     stdin_script: Option<String>,
+    cancellable: Option<bool>,
 ) -> Result<String, String> {
+    if cancellable.unwrap_or(false) {
+        check_remote_cmd_cancelled()?;
+        return remote_command_cancellable(username, password, server, command, stdin_script.as_deref())
+            .await;
+    }
+
     let max_attempts = retry_count.unwrap_or(MAX_RETRIES).max(1);
     let delay = retry_interval_secs
         .filter(|s| *s > 0)
@@ -330,6 +339,100 @@ async fn remote_command(
             ssh_pool::invalidate(username, server);
             Err(e)
         }
+    }
+}
+
+/// 可提前终止的远程命令执行（服务器管理「执行命令」入口专用）
+///
+/// 使用独立 SSH 会话并设非阻塞，轮询读取输出并在每轮检查 `REMOTE_CMD_CANCEL`。
+/// 一旦取消即提前返回 Err(CANCELLED_MSG)，channel/session 随函数退出关闭，
+/// SSH 服务端随之结束远端命令；不触碰连接池共享会话。
+async fn remote_command_cancellable(
+    username: &str,
+    password: &str,
+    server: &str,
+    command: &str,
+    stdin_script: Option<&str>,
+) -> Result<String, String> {
+    let sess = ssh_pool::connect_session(username, password, server)?;
+    let mut channel = sess
+        .channel_session()
+        .map_err(|_| "无法打开远程命令通道".to_string())?;
+    println!("执行远程命令(可终止): {}", command);
+    channel
+        .exec(command)
+        .map_err(|_| "无法执行命令".to_string())?;
+
+    if let Some(script) = stdin_script {
+        channel
+            .write_all(script.as_bytes())
+            .map_err(|_| "无法写入远程命令输入".to_string())?;
+        channel
+            .send_eof()
+            .map_err(|_| "无法结束远程命令输入".to_string())?;
+    }
+
+    // 非阻塞轮询：读顺序与原 remote_command 一致（先 stdout 再 stderr），
+    // 避免改变 PowerShell CLIXML / 错误回退 stderr 的既有行为。
+    sess.set_blocking(false);
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        check_remote_cmd_cancelled()?;
+        match channel.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => stdout_bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("无法读取命令输出: {}", e)),
+        }
+    }
+
+    loop {
+        check_remote_cmd_cancelled()?;
+        match channel.stderr().read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => stderr_bytes.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("无法读取命令错误输出: {}", e)),
+        }
+    }
+
+    loop {
+        check_remote_cmd_cancelled()?;
+        match channel.wait_close() {
+            Ok(()) => break,
+            Err(e) => {
+                if std::io::Error::from(e).kind() == ErrorKind::WouldBlock {
+                    std::thread::sleep(Duration::from_millis(50));
+                } else {
+                    return Err("无法关闭命令通道".to_string());
+                }
+            }
+        }
+    }
+    let exit_status = channel
+        .exit_status()
+        .map_err(|_| "无法获取命令退出状态".to_string())?;
+
+    let stdout = sanitize_clixml(&smart_decode_bytes(&stdout_bytes));
+    let stderr = sanitize_clixml(&smart_decode_bytes(&stderr_bytes));
+    if exit_status == 0 {
+        if stdout.trim().is_empty() {
+            Ok(stderr)
+        } else {
+            Ok(stdout)
+        }
+    } else {
+        Err(format!(
+            "命令执行异常。退出状态：{}。输出：{}；错误输出：{}",
+            exit_status, stdout, stderr
+        ))
     }
 }
 

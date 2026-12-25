@@ -61,18 +61,59 @@
 	--el-fill-color-lighter: var(--next-color-hover-rgba) !important;
 
 	// button
-	// 实色按钮强制白字；text/link 按钮无背景，需保留类型色
-	.el-button--primary:not(.is-text):not(.is-link),
-	.el-button--info:not(.is-text):not(.is-link),
-	.el-button--danger:not(.is-text):not(.is-link),
-	.el-button--success:not(.is-text):not(.is-link),
-	.el-button--warning:not(.is-text):not(.is-link) {
+	// 实色按钮强制白字；text/link 按钮无背景，需保留类型色；plain 按钮为浅色底，保持类型色文字
+	.el-button--primary:not(.is-text):not(.is-link):not(.is-plain),
+	.el-button--info:not(.is-text):not(.is-link):not(.is-plain),
+	.el-button--danger:not(.is-text):not(.is-link):not(.is-plain),
+	.el-button--success:not(.is-text):not(.is-link):not(.is-plain),
+	.el-button--warning:not(.is-text):not(.is-link):not(.is-plain) {
 		--el-button-text-color: var(--next-color-white) !important;
 		--el-button-hover-text-color: var(--next-color-white) !important;
 		--el-button-disabled-text-color: var(--next-color-white) !important;
 		&:hover {
 			border-color: var(--el-button-hover-border-color, var(--el-button-hover-bg-color)) !important;
 		}
+	}
+	// plain 按钮深色适配：底色/边框改为类型色低透明度，避免浅粉/浅绿等亮块；hover 回落实色 + 白字
+	.el-button--primary.is-plain {
+		--el-button-bg-color: rgba(64, 158, 255, 0.12) !important;
+		--el-button-border-color: rgba(64, 158, 255, 0.45) !important;
+		--el-button-text-color: var(--el-color-primary) !important;
+		--el-button-hover-bg-color: var(--el-color-primary) !important;
+		--el-button-hover-border-color: var(--el-color-primary) !important;
+		--el-button-hover-text-color: var(--next-color-white) !important;
+	}
+	.el-button--info.is-plain {
+		--el-button-bg-color: rgba(144, 147, 153, 0.12) !important;
+		--el-button-border-color: rgba(144, 147, 153, 0.45) !important;
+		--el-button-text-color: var(--el-color-info) !important;
+		--el-button-hover-bg-color: var(--el-color-info) !important;
+		--el-button-hover-border-color: var(--el-color-info) !important;
+		--el-button-hover-text-color: var(--next-color-white) !important;
+	}
+	.el-button--danger.is-plain {
+		--el-button-bg-color: rgba(245, 108, 108, 0.12) !important;
+		--el-button-border-color: rgba(245, 108, 108, 0.45) !important;
+		--el-button-text-color: var(--el-color-danger) !important;
+		--el-button-hover-bg-color: var(--el-color-danger) !important;
+		--el-button-hover-border-color: var(--el-color-danger) !important;
+		--el-button-hover-text-color: var(--next-color-white) !important;
+	}
+	.el-button--success.is-plain {
+		--el-button-bg-color: rgba(103, 194, 58, 0.12) !important;
+		--el-button-border-color: rgba(103, 194, 58, 0.45) !important;
+		--el-button-text-color: var(--el-color-success) !important;
+		--el-button-hover-bg-color: var(--el-color-success) !important;
+		--el-button-hover-border-color: var(--el-color-success) !important;
+		--el-button-hover-text-color: var(--next-color-white) !important;
+	}
+	.el-button--warning.is-plain {
+		--el-button-bg-color: rgba(230, 162, 60, 0.12) !important;
+		--el-button-border-color: rgba(230, 162, 60, 0.45) !important;
+		--el-button-text-color: var(--el-color-warning) !important;
+		--el-button-hover-bg-color: var(--el-color-warning) !important;
+		--el-button-hover-border-color: var(--el-color-warning) !important;
+		--el-button-hover-text-color: var(--next-color-white) !important;
 	}
 	.el-button--primary.is-text,
 	.el-button--primary.is-link {

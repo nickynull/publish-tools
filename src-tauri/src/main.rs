@@ -257,6 +257,7 @@ fn main() {
             file_module::invalidate_ssh_session,
             cancel::set_publish_cancel,
             cancel::set_file_op_cancel,
+            cancel::cancel_remote_command,
             upload_module::sync_dir_to_server,
             upload_module::cancel_sync_upload,
             discovery_module::discover_local_services,

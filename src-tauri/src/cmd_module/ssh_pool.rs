@@ -85,6 +85,25 @@ pub fn get_session(username: &str, password: &str, server: &str) -> Result<Share
     }
 
     // 2. 创建新会话
+    let sess = connect_session(username, password, server)?;
+
+    let pooled = PooledSession {
+        session: sess,
+        last_used: Instant::now(),
+    };
+    let shared = Arc::new(Mutex::new(pooled));
+    {
+        let mut map = pool().lock().map_err(|_| "SSH 连接池锁中毒".to_string())?;
+        map.insert(key, shared.clone());
+    }
+
+    Ok(shared)
+}
+
+/// 建立一个已认证的独立 SSH 会话（不入池）
+///
+/// 供需要独占非阻塞模式的可取消命令使用，避免改动连接池共享会话的阻塞模式。
+pub fn connect_session(username: &str, password: &str, server: &str) -> Result<Session, String> {
     // server 形如 "ip:port"；解析成功用带超时建连（连不上 5s 内立即报错），
     // 解析失败（如直接传主机名）回退到原始 connect 保持兼容
     let tcp = match server.parse::<std::net::SocketAddr>() {
@@ -105,18 +124,7 @@ pub fn get_session(username: &str, password: &str, server: &str) -> Result<Share
         return Err("身份验证失败".to_string());
     }
     sess.set_keepalive(true, KEEPALIVE_INTERVAL);
-
-    let pooled = PooledSession {
-        session: sess,
-        last_used: Instant::now(),
-    };
-    let shared = Arc::new(Mutex::new(pooled));
-    {
-        let mut map = pool().lock().map_err(|_| "SSH 连接池锁中毒".to_string())?;
-        map.insert(key, shared.clone());
-    }
-
-    Ok(shared)
+    Ok(sess)
 }
 
 /// 主动使某个会话失效（例：切换项目后密码可能不同、或调用方检测到通道级错误）。

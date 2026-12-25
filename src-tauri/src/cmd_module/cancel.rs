@@ -21,6 +21,11 @@ static PUBLISH_CANCEL: AtomicBool = AtomicBool::new(false);
 /// 也避免「发布点停止」误停文件管理。仅文件管理弹窗发起的上传/删除使用。
 static FILE_OP_CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// 服务器管理「执行命令」独立取消标记
+///
+/// 与发布停止、文件管理终止均分开，避免手动执行命令时误停其它任务。
+static REMOTE_CMD_CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// 已取消时的标准错误文案（前端日志据此识别为主动停止）
 pub const CANCELLED_MSG: &str = "已手动停止";
 
@@ -35,6 +40,24 @@ pub fn set_file_cancel(cancel: bool) {
 /// 文件操作是否已请求终止
 pub fn is_file_cancelled() -> bool {
     FILE_OP_CANCEL.load(Ordering::SeqCst)
+}
+
+/// 置位/复位远程命令取消标记
+pub fn set_remote_cmd_cancel(cancel: bool) {
+    REMOTE_CMD_CANCEL.store(cancel, Ordering::SeqCst);
+}
+
+/// 远程命令是否已请求终止
+pub fn is_remote_cmd_cancelled() -> bool {
+    REMOTE_CMD_CANCEL.load(Ordering::SeqCst)
+}
+
+/// 远程命令已终止则返回 Err，否则返回 Ok
+pub fn check_remote_cmd_cancelled() -> Result<(), String> {
+    if is_remote_cmd_cancelled() {
+        return Err(CANCELLED_MSG.to_string());
+    }
+    Ok(())
 }
 
 /// 置位/复位取消标记
@@ -100,5 +123,12 @@ pub fn set_publish_cancel(cancel: bool) -> Result<(), String> {
 #[tauri::command]
 pub fn set_file_op_cancel(cancel: bool) -> Result<(), String> {
     set_file_cancel(cancel);
+    Ok(())
+}
+
+/// 设置远程命令取消标记（前端服务器管理「终止执行」调用）
+#[tauri::command]
+pub fn cancel_remote_command(cancel: bool) -> Result<(), String> {
+    set_remote_cmd_cancel(cancel);
     Ok(())
 }

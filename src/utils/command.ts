@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { InvokeArgs } from "@tauri-apps/api/core";
 
 const REMOTE_STDIN_THRESHOLD = 200;
+const POWERSHELL_STDIN_COMMAND = "powershell -NoProfile -NonInteractive -Command -";
+const POWERSHELL_ENCODED_PREFIX = "powershell -NoProfile -EncodedCommand ";
 
 /**
  * 调用Rust后台命令
@@ -19,9 +21,20 @@ export function cmdInvoke<T = any>(cmd: string, args?: InvokeArgs): Promise<Data
         const namedArgs = args as Record<string, unknown>;
         if (typeof namedArgs.command === "string") {
             const command = namedArgs.command;
-            // 远端 SSH exec 通道对命令行约 240 字符截断，长命令改由 stdin 传给 /bin/sh -s
+            // 远端 SSH exec 通道对命令行约 240 字符截断，长命令改由 stdin 下发；
+            // Windows 编码命令交给 powershell -Command - 在内存解码执行（不依赖 /bin/sh、不嵌套子进程），
+            // 其余长命令仍走 /bin/sh -s
             if (command.length > REMOTE_STDIN_THRESHOLD) {
-                invokeArgs = { ...namedArgs, command: "/bin/sh -s", stdinScript: `${command}\n` };
+                if (command.startsWith(POWERSHELL_ENCODED_PREFIX)) {
+                    const encoded = command.slice(POWERSHELL_ENCODED_PREFIX.length).trim();
+                    invokeArgs = {
+                        ...namedArgs,
+                        command: POWERSHELL_STDIN_COMMAND,
+                        stdinScript: `$__psEncodedScript = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encoded}')); Invoke-Expression $__psEncodedScript\n`,
+                    };
+                } else {
+                    invokeArgs = { ...namedArgs, command: "/bin/sh -s", stdinScript: `${command}\n` };
+                }
             }
         }
     }

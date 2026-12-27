@@ -223,12 +223,18 @@ pub async fn execute_remote_command(
         .map(Duration::from_secs)
         .unwrap_or(RETRY_DELAY);
     let mut attempts = 0;
+    let mut last_error = String::new();
 
     while attempts < max_attempts {
         check_cancelled()?;
         match remote_command(username, password, server, command, stdin_script.as_deref()).await {
             Ok(output) => return Ok(output),
             Err(e) => {
+                // 执行中被主动停止：不重试、不打印重试日志
+                if e == CANCELLED_MSG || is_cancelled() {
+                    return Err(CANCELLED_MSG.to_string());
+                }
+                last_error = e.clone();
                 attempts += 1;
                 emit_retry(
                     Some(&app),
@@ -245,12 +251,12 @@ pub async fn execute_remote_command(
         }
     }
     Err(format!(
-        "尝试 {} 次后，仍无法执行命令：{}",
-        attempts, command
+        "尝试 {} 次后，仍无法执行命令：{}：{}",
+        attempts, command, last_error
     ))
 }
 
-/// 服务器上执行命令
+/// 服务器上执行命令（发布等常规链路，轮询发布停止标记）
 ///
 /// # Arguments
 /// * `username` - 用户名称
@@ -258,10 +264,6 @@ pub async fn execute_remote_command(
 /// * `server` - 服务器地址
 /// * `command` - 执行的命令
 /// * `stdin_script` - 可选的 stdin 脚本，配合 /bin/sh -s 下发长命令
-///
-/// # Returns
-/// * `Ok(true)` 成功
-/// * `Err(String)` 失败
 async fn remote_command(
     username: &str,
     password: &str,
@@ -269,84 +271,15 @@ async fn remote_command(
     command: &str,
     stdin_script: Option<&str>,
 ) -> Result<String, String> {
-    // 从连接池取（或新建）已认证的 SSH 会话
-    let shared = ssh_pool::get_session(username, password, server)?;
-
-    // 在锁内完成 channel 全生命周期，避免 libssh2 同会话并发使用
-    let channel_outcome: Result<(i32, String, String), String> = (|| {
-        let mut entry = shared.lock().map_err(|_| "SSH 会话锁中毒".to_string())?;
-
-        let (exit_status, stdout, stderr) = {
-            let mut channel = entry
-                .session
-                .channel_session()
-                .map_err(|_| "无法打开远程命令通道".to_string())?;
-            println!("执行远程命令: {}", command);
-            channel
-                .exec(command)
-                .map_err(|_| "无法执行命令".to_string())?;
-
-            // 长命令经 stdin 传给 /bin/sh -s，绕开远端 exec 命令行长度截断
-            if let Some(script) = stdin_script {
-                channel
-                    .write_all(script.as_bytes())
-                    .map_err(|_| "无法写入远程命令输入".to_string())?;
-                channel
-                    .send_eof()
-                    .map_err(|_| "无法结束远程命令输入".to_string())?;
-            }
-
-            let mut stdout_bytes = Vec::new();
-            let mut stderr_bytes = Vec::new();
-            channel
-                .read_to_end(&mut stdout_bytes)
-                .map_err(|_| "无法读取命令输出".to_string())?;
-            channel
-                .stderr()
-                .read_to_end(&mut stderr_bytes)
-                .map_err(|_| "无法读取命令错误输出".to_string())?;
-            channel
-                .wait_close()
-                .map_err(|_| "无法关闭命令通道".to_string())?;
-            let status = channel
-                .exit_status()
-                .map_err(|_| "无法获取命令退出状态".to_string())?;
-
-            (
-                status,
-                sanitize_clixml(&smart_decode_bytes(&stdout_bytes)),
-                sanitize_clixml(&smart_decode_bytes(&stderr_bytes)),
-            )
-        };
-
-        entry.last_used = Instant::now();
-        Ok((exit_status, stdout, stderr))
-    })();
-
-    match channel_outcome {
-        Ok((exit_status, stdout, stderr)) => {
-            if exit_status == 0 {
-                // PowerShell 的错误/CLIXML 多走 stderr 且自身仍以 0 退出，
-                // stdout 为空时回退返回 stderr，避免真实错误被静默丢弃
-                if stdout.trim().is_empty() {
-                    Ok(stderr)
-                } else {
-                    Ok(stdout)
-                }
-            } else {
-                // 命令业务级失败：会话本身仍可继续复用，无需丢弃
-                Err(format!(
-                    "命令执行异常。退出状态：{}。输出：{}；错误输出：{}",
-                    exit_status, stdout, stderr
-                ))
-            }
-        }
-        Err(e) => {
-            // 通道级错误（连接断开等），使会话失效以便下次重建
-            ssh_pool::invalidate(username, server);
-            Err(e)
-        }
-    }
+    remote_command_inner(
+        username,
+        password,
+        server,
+        command,
+        stdin_script,
+        is_cancelled,
+    )
+    .await
 }
 
 /// 可提前终止的远程命令执行（服务器管理「执行命令」与服务发现共用）
@@ -362,14 +295,42 @@ pub(crate) async fn remote_command_cancellable(
     stdin_script: Option<&str>,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
+    remote_command_inner(
+        username,
+        password,
+        server,
+        command,
+        stdin_script,
+        is_cancelled,
+    )
+    .await
+}
+
+/// 远程命令执行统一实现
+///
+/// 独立 SSH 会话（建连保留 5s/30s 超时配置）：stdin 在阻塞模式下写入并发送 EOF，
+/// 随后切换到非阻塞，同一轮交替读取 stdout 与 stderr、轮询 wait_close，
+/// 执行期不设阻塞读超时，避免进度/错误（CLIXML）把 stderr 写满通道窗口造成死锁。
+/// 每轮检查 `is_cancelled`，取消即返回 Err(CANCELLED_MSG)。
+async fn remote_command_inner(
+    username: &str,
+    password: &str,
+    server: &str,
+    command: &str,
+    stdin_script: Option<&str>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
     let sess = ssh_pool::connect_session(username, password, server)?;
     let mut channel = sess
         .channel_session()
         .map_err(|e| format!("无法打开远程命令通道: {}", e))?;
+    println!("执行远程命令: {}", command);
     channel
         .exec(command)
         .map_err(|e| format!("无法执行命令: {}", e))?;
 
+    // 长命令经 stdin 传给 /bin/sh -s，绕开远端 exec 命令行长度截断；
+    // libssh2 非阻塞写需按 socket 方向等待可写/可读，因此 stdin 保持阻塞写入完成再切换非阻塞
     if let Some(script) = stdin_script {
         channel
             .write_all(script.as_bytes())
@@ -379,9 +340,9 @@ pub(crate) async fn remote_command_cancellable(
             .map_err(|e| format!("无法结束远程命令输入: {}", e))?;
     }
 
-    // 非阻塞轮询：同一轮交替读取 stdout 与 stderr，避免进度/错误（CLIXML）
-    // 把 stderr 写满通道窗口导致服务端阻塞、stdout 永不 EOF（先读完 stdout 再读 stderr 会死锁）。
+    // 非阻塞模式：后续读 stdout/stderr、wait_close 以 WouldBlock 轮询推进
     sess.set_blocking(false);
+
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let mut buf = [0u8; 4096];
@@ -443,6 +404,8 @@ pub(crate) async fn remote_command_cancellable(
     let stdout = sanitize_clixml(&smart_decode_bytes(&stdout_bytes));
     let stderr = sanitize_clixml(&smart_decode_bytes(&stderr_bytes));
     if exit_status == 0 {
+        // PowerShell 的错误/CLIXML 多走 stderr 且自身仍以 0 退出，
+        // stdout 为空时回退返回 stderr，避免真实错误被静默丢弃
         if stdout.trim().is_empty() {
             Ok(stderr)
         } else {

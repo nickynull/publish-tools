@@ -871,6 +871,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							username: uName,
 							password: uPwd,
 							server: serverAddress,
+							retryCount: 1,
 							command: buildWindowsScript(
 								`Copy-Item -Path '${escapePowerShellLiteral(removeSlash(ins.path).replace(/\//g, "\\"))}' -Destination '${escapePowerShellLiteral(
 									backupTarget.replace(/\//g, "\\")
@@ -882,6 +883,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							username: uName,
 							password: uPwd,
 							server: serverAddress,
+							retryCount: 1,
 							command: `cp -a '${removeSlash(ins.path)}' '${backupTarget}'`,
 						});
 					}
@@ -1359,7 +1361,9 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 		server: string;
 	}): Promise<boolean> => {
 		const command = params.isWindows
-			? `powershell -NoProfile -Command "if (Get-Command Expand-Archive -ErrorAction SilentlyContinue) { Write-Output 'UNZIP_OK' } else { Write-Output 'UNZIP_MISSING' }"`
+			? buildWindowsScript(
+					`if (Get-Command Expand-Archive -ErrorAction SilentlyContinue) { Write-Output 'UNZIP_OK' } else { Write-Output 'UNZIP_MISSING' }`
+				)
 			: `command -v unzip >/dev/null 2>&1 && echo UNZIP_OK || echo UNZIP_MISSING`;
 		const probeResult = await execRemote({
 			username: params.username,
@@ -1462,6 +1466,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			username: params.username,
 			password: params.password,
 			server: params.server,
+			retryCount: 1,
 			command: unzipCommand,
 		});
 		if (unzipResult.code !== 0) {
@@ -1535,6 +1540,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 			username: params.username,
 			password: params.password,
 			server: params.server,
+			retryCount: 1,
 			command,
 		});
 		if (result.code !== 0) {
@@ -2593,6 +2599,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				username: serverInfo.account,
 				password: serverInfo.pwd,
 				server: serverAddress,
+				retryCount: 1,
 				command: buildWindowsScript(
 					`Remove-Item -LiteralPath '${escapePowerShellLiteral(String(row.backupPath).replace(/\//g, "\\"))}' -Recurse -Force -ErrorAction Stop`
 				),
@@ -2602,6 +2609,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				username: serverInfo.account,
 				password: serverInfo.pwd,
 				server: serverAddress,
+				retryCount: 1,
 				command: `rm -rf '${row.backupPath}'`,
 			});
 		}
@@ -2701,6 +2709,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				username: serverInfo.account,
 				password: serverInfo.pwd,
 				server: serverAddress,
+				retryCount: 1,
 				command: buildWindowsScript(
 					`if (-not (Test-Path -LiteralPath '${winBackupPath}')) { Write-Output 'BACKUP_NOT_FOUND'; exit 1 }`,
 					`if (-not (Test-Path -LiteralPath '${winServicePath}')) { New-Item -ItemType Directory -Force -Path '${winServicePath}' -ErrorAction Stop | Out-Null }`,
@@ -2716,6 +2725,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 				username: serverInfo.account,
 				password: serverInfo.pwd,
 				server: serverAddress,
+				retryCount: 1,
 				command: `test -d '${params.backupPath}' || { echo 'BACKUP_NOT_FOUND'; exit 1; }; mkdir -p '${servicePath}'; ${findArgs}`,
 			});
 		}
@@ -2894,6 +2904,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							username: uName,
 							password: uPwd,
 							server: serverAddress,
+							retryCount: 1,
 							command: buildWindowsScript(
 								`if (-not (Test-Path -LiteralPath '${winStagingModule}')) { Write-Output 'STAGING_NOT_FOUND'; exit 1 }`,
 								`Copy-Item -Path '${winStagingModule}\\*' -Destination '${winServicePath}' -Recurse -Force -ErrorAction Stop`
@@ -2904,6 +2915,7 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 							username: uName,
 							password: uPwd,
 							server: serverAddress,
+							retryCount: 1,
 							command: `test -d '${stagingBase}/${ins.module}' || { echo 'STAGING_NOT_FOUND'; exit 1; }; mkdir -p '${removeSlash(ins.path)}'; cp -a '${stagingBase}/${ins.module}/.' '${removeSlash(ins.path)}/'`,
 						});
 					} else {

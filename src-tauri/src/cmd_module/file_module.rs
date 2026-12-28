@@ -192,6 +192,7 @@ pub async fn server_connection(
 /// # Returns
 /// * `Ok(true)` 成功
 /// * `Err(String)` 失败
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn execute_remote_command(
     app: tauri::AppHandle,

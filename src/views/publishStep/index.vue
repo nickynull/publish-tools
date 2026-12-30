@@ -329,6 +329,8 @@
                     title="停止当前查询/服务操作" @click="onStopDialogOp">停止</el-button>
                 <span class="status-batch-tip">勾选服务或整个服务器可批量操作；操作日志记录在「总体日志」中</span>
                 <div class="status-collapse-bar">
+                    <el-button size="small" text :loading="serviceStatusLoading" :disabled="isDialogOperating"
+                        @click="onRefreshServiceStatus">刷新状态</el-button>
                     <el-button size="small" text @click="onExpandAllGroups">全部展开</el-button>
                     <el-button size="small" text @click="onCollapseAllGroups">全部折叠</el-button>
                 </div>
@@ -1445,6 +1447,21 @@ const onControlService = (row: ServiceStatusRow, action: "stop" | "start" | "res
 };
 const onBatchControlService = (action: "stop" | "start" | "restart") => {
     runControlService(selectedStatusRows.value, action);
+};
+const onRefreshServiceStatus = async () => {
+    // 复位停止标记（清除上次停止残留的后端取消标记），使本次查询可正常执行且支持停止
+    stepPublishApi.resetStopState();
+    serviceStatusLoading.value = true;
+    try {
+        const result = await stepPublishApi.getServiceStatuses();
+        if (result.code !== 0) {
+            ElMessage.warning(result.msg);
+        }
+        serviceStatusRows.value = result.data || [];
+        selectedStatusKeys.value = new Set();
+    } finally {
+        serviceStatusLoading.value = false;
+    }
 };
 const onShowServiceStatus = async (index: number) => {
     const currModule = state.funModule.find((item) => item.loading);

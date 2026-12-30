@@ -1924,16 +1924,33 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 						if (queryResult.code !== 0) {
 							status = { statusText: "查询失败", running: null };
 							printInfoLog(`服务状态查询失败：${serverInfo.name} / ${ins.identity}：${queryResult.data}`, "log-error");
-						} else if (output.includes("RUNNING")) {
-							status = { statusText: "运行中", running: true };
-						} else if (output.includes("STOPPED")) {
-							status = { statusText: "已停止", running: false };
 						} else {
-							status = { statusText: "未找到服务", running: null };
-							printInfoLog(
-								`服务状态查询：${serverInfo.name} 未找到服务 ${ins.identity}${output.trim() ? `（原始输出：${output.trim()}）` : ""}`,
-								"log-warning"
-							);
+							const stateMatch = output.match(/(?:^|\s)STATE\s*:?\s+\d\s+(\S+)/i);
+							const state = stateMatch?.[1]?.toUpperCase() || "";
+							const stateLabels: Record<string, { statusText: string; running: boolean | null }> = {
+								RUNNING: { statusText: "运行中", running: true },
+								STOPPED: { statusText: "已停止", running: false },
+								START_PENDING: { statusText: "正在启动", running: null },
+								STOP_PENDING: { statusText: "正在停止", running: null },
+								CONTINUE_PENDING: { statusText: "继续中", running: null },
+								PAUSE_PENDING: { statusText: "暂停中", running: null },
+								PAUSED: { statusText: "已暂停", running: null },
+							};
+							if (stateLabels[state]) {
+								status = stateLabels[state];
+							} else if (/(?:^|\D)1060(?:\D|$)/.test(output)) {
+								status = { statusText: "未找到服务", running: null };
+								printInfoLog(
+									`服务状态查询：${serverInfo.name} 未找到服务 ${ins.identity}${output.trim() ? `（原始输出：${output.trim()}）` : ""}`,
+									"log-warning"
+								);
+							} else {
+								status = { statusText: "未知状态", running: null };
+								printInfoLog(
+									`服务状态查询：${serverInfo.name} / ${ins.identity} 状态未知${output.trim() ? `（原始输出：${output.trim()}）` : ""}`,
+									"log-warning"
+								);
+							}
 						}
 					} else if (serverInfo.os === 2) {
 						printInfoLog(`查询服务状态：${serverInfo.name}（${serverAddress}，${displayOs(Number(serverInfo.os))}）docker inspect ${ins.identity}`);
@@ -1945,17 +1962,31 @@ export function useStepPublish(ctx: StepPublishContext, log: StepLogApi) {
 						});
 						const output = String(queryResult.data || "").trim();
 						if (queryResult.code !== 0 || !output) {
-							status = { statusText: "未找到容器", running: null };
-							printInfoLog(
-								`服务状态查询：${serverInfo.name} 未找到容器 ${ins.identity}${queryResult.data ? `：${queryResult.data}` : ""}`,
-								"log-warning"
-							);
-						} else if (output === "running") {
-							status = { statusText: "运行中", running: true };
-						} else if (output === "exited" || output === "dead") {
-							status = { statusText: "已停止", running: false };
+							const queryError = String(queryResult.data || "");
+							if (queryResult.code !== 0 && /No such (?:object|container)/i.test(queryError)) {
+								status = { statusText: "未找到容器", running: null };
+								printInfoLog(`服务状态查询：${serverInfo.name} 未找到容器 ${ins.identity}${queryError ? `：${queryError}` : ""}`, "log-warning");
+							} else {
+								status = { statusText: "查询失败", running: null };
+								printInfoLog(`服务状态查询失败：${serverInfo.name} / ${ins.identity}：${queryError || "无输出"}`, "log-error");
+							}
 						} else {
-							status = { statusText: output, running: null };
+							const stateLabels: Record<string, { statusText: string; running: boolean | null }> = {
+								created: { statusText: "已创建", running: null },
+								restarting: { statusText: "正在重启", running: null },
+								running: { statusText: "运行中", running: true },
+								removing: { statusText: "正在删除", running: null },
+								paused: { statusText: "已暂停", running: null },
+								exited: { statusText: "已停止", running: false },
+								dead: { statusText: "已停止", running: false },
+							};
+							const state = stateLabels[output];
+							if (state) {
+								status = state;
+							} else {
+								status = { statusText: "未知状态", running: null };
+								printInfoLog(`服务状态查询：${serverInfo.name} / ${ins.identity} 状态未知（原始输出：${output}）`, "log-warning");
+							}
 						}
 					} else {
 						status = { statusText: `未知环境(${displayOs(Number(serverInfo.os))})`, running: null };

@@ -44,6 +44,32 @@
               </el-select>
             </el-form-item>
           </el-col>
+          <el-col :span="24">
+            <el-row :gutter="10">
+              <el-col :span="9" class="mb15">
+                <el-form-item label-width="100" label="获取代码" prop="codeMode">
+                  <el-select v-model="state.ruleForm.codeMode" placeholder="请选择获取代码方式" @change="onCodeModeChange">
+                    <el-option label="TFS" value="TFS" />
+                    <el-option label="Git" value="Git" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="15" class="mb15" v-if="state.ruleForm.codeMode === 'TFS'">
+                <el-form-item label-width="0" prop="codeSourceId">
+                  <el-select filterable placeholder="请选择TFS" size="default" v-model="state.ruleForm.codeSourceId">
+                    <el-option v-for="tfs in tfsList" :key="tfs.id" :label="tfs.tfsName" :value="tfs.id" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="15" class="mb15" v-else-if="state.ruleForm.codeMode === 'Git'">
+                <el-form-item label-width="0" prop="codeSourceId">
+                  <el-select filterable placeholder="请选择Git" size="default" v-model="state.ruleForm.codeSourceId">
+                    <el-option v-for="git in gitList" :key="git.id" :label="git.gitName" :value="git.id" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+            </el-row>
+          </el-col>
           <el-col :span="9" class="mb15">
             <el-form-item label-width="100" label="获取dll方式" prop="dllMode">
               <el-select v-model="state.ruleForm.dllMode" placeholder="请选择dll获取方式" @change="onDllModeChange">
@@ -362,6 +388,11 @@
                     maxlength="450" clearable></el-input>
                 </el-form-item>
               </el-col>
+              <el-col :span="24" class="mb15" v-if="state.ruleForm.configItems.wpfClient.clientPath">
+                <div class="wpf-arch-tip">
+                  ARM64 产物目录：{{ getWpfArchClientPath(state.ruleForm.configItems.wpfClient.clientPath, "arm64") }}（编译时自动生成，无需配置）
+                </div>
+              </el-col>
               <el-col :span="24" class="mb15">
                 <el-form-item label-width="135" label="选择生成目录" prop="configItems.wpfClient.generateDirJson" :rules="[
                   {
@@ -426,16 +457,34 @@
                 <legend class="form-server-legend">{{ wpfServer.name }}</legend>
                 <el-row>
                   <el-col :span="24">
-                    <el-form-item label-width="0">
-                      <template v-for="serverVal in wpfServer.serverPathArr[0].value" :key="serverVal.identity">
-                        <el-input v-model="serverVal.path" placeholder="请输入发布路径" maxlength="200" clearable>
-                          <template #prepend>发布路径</template>
-                        </el-input>
+                    <div class="wpf-arch-path-row"
+                      v-for="(serverVal, valIndex) in (wpfServer.serverPathArr[0].value || [])" :key="valIndex">
+                      <el-select v-model="serverVal.arch" class="wpf-arch-select" placeholder="类型"
+                        :disabled="formDisabled">
+                        <el-option v-for="archItem in wpfArchOptions" :key="archItem.value"
+                          :label="archItem.label" :value="archItem.value" />
+                      </el-select>
+                      <el-input v-model="serverVal.path" placeholder="请输入发布路径" maxlength="200" clearable
+                        class="wpf-arch-path-input">
+                        <template #prepend>发布路径</template>
+                      </el-input>
+                      <template v-if="formDisabled === false">
+                        <el-icon v-if="valIndex === 0" title="新增发布路径" color="#A8ABB2" :size="26"
+                          @click="addWpfPublishPath(wpfServer)">
+                          <CirclePlus />
+                        </el-icon>
+                        <el-icon v-else-if="(wpfServer.serverPathArr[0].value || []).length > 1" title="移除"
+                          color="#F56C6C" :size="26" @click="removeWpfPublishPath(wpfServer, valIndex)">
+                          <Remove />
+                        </el-icon>
                       </template>
-                    </el-form-item>
+                    </div>
                   </el-col>
                 </el-row>
               </fieldset>
+              <p class="wpf-arch-tip" v-if="!state.ruleForm.configItems.isNewVersion">
+                旧版框架不支持 arm64，如需 ARM 客户端请勾选「是否 10.2+ 版本」
+              </p>
             </el-row>
           </el-tab-pane>
           <el-tab-pane label="SpcMonitor" name="SpcMonitor">
@@ -497,25 +546,42 @@
               placement="top" effect="light">
               <el-form-item label="MsBuild路径" prop="msBuildPath">
                 <el-input v-model="state.ruleForm.msBuildPath" placeholder="请输入MsBuild路径" maxlength="450"
-                  clearable></el-input>
+                  clearable>
+                  <template #append v-if="!formDisabled">
+                    <el-button type="info" size="small" @click="onFindMsBuildPath" :icon="Place" title="自动获取"></el-button>
+                  </template>
+                </el-input>
               </el-form-item>
             </el-tooltip>
           </el-col>
-          <el-col :span="6" class="mt15">
-            <el-form-item label="重新编译" prop="isRebuild">
-              <el-tooltip content="【/t:Rebuild】建议勾选！" placement="bottom" effect="light">
-                <el-switch v-model="state.ruleForm.configItems.isRebuild" :active-value="1" :inactive-value="0"
-                  inline-prompt active-text="是" inactive-text="否" size="default" />
-              </el-tooltip>
-            </el-form-item>
+          <el-col :span="24" class="mt15">
+            <div class="switch-row">
+              <el-form-item label="重新编译" prop="isRebuild" label-width="auto">
+                <el-tooltip content="【/t:Rebuild】建议勾选！" placement="bottom" effect="light">
+                  <el-switch v-model="state.ruleForm.configItems.isRebuild" :active-value="1" :inactive-value="0"
+                    inline-prompt active-text="开启" inactive-text="关闭" size="default" />
+                </el-tooltip>
+              </el-form-item>
+              <el-form-item label="发布前备份" prop="isBackup" label-width="auto">
+                <el-switch v-model="state.ruleForm.configItems.isBackup" :active-value="1" :inactive-value="0"
+                  inline-prompt active-text="开启" inactive-text="关闭" size="default" />
+              </el-form-item>
+              <el-form-item label="拉取最新代码" prop="isPullLatest" label-width="auto">
+                <el-tooltip content="开启后，[一键发布]会在编译前获取TFS/Git最新代码" placement="bottom" effect="light">
+                  <el-switch v-model="state.ruleForm.configItems.isPullLatest" :active-value="1" :inactive-value="0"
+                    inline-prompt active-text="开启" inactive-text="关闭" size="default" />
+                </el-tooltip>
+              </el-form-item>
+              <el-form-item label="发布前预检" prop="isPreflight" label-width="auto">
+                <el-tooltip content="开启后，[一键发布]/[手动发布]会先做一次预检（配置完整性、MSBuild 路径、服务器连通性）；有错误则阻断发布"
+                  placement="bottom" effect="light">
+                  <el-switch v-model="state.ruleForm.configItems.isPreflight" :active-value="1" :inactive-value="0"
+                    inline-prompt active-text="开启" inactive-text="关闭" size="default" />
+                </el-tooltip>
+              </el-form-item>
+            </div>
           </el-col>
-          <el-col :span="6" class="mt15">
-            <el-form-item label="发布前备份" prop="isBackup">
-              <el-switch v-model="state.ruleForm.configItems.isBackup" :active-value="1" :inactive-value="0"
-                inline-prompt active-text="开启" inactive-text="关闭" size="default" />
-            </el-form-item>
-          </el-col>
-          <el-col :span="24" class="mb15">
+          <el-col :span="24" class="mt15 mb15">
             <el-form-item label="备份路径" prop="configItems.backupBasePath">
               <el-input v-model="state.ruleForm.configItems.backupBasePath" placeholder="选填，配置后备份到指定路径；不填则使用默认路径"
                 maxlength="450" clearable></el-input>
@@ -530,7 +596,7 @@
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import type { FormRules } from "element-plus";
 import { ElMessage } from "element-plus";
-import { CirclePlus, Remove, Files } from "@element-plus/icons-vue";
+import { CirclePlus, Remove, Files, Place } from "@element-plus/icons-vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import _ from "lodash";
 import { cmdInvoke } from "@/utils/command";
@@ -542,6 +608,15 @@ import { useGitDb } from "@/database/git/index";
 import { formatDate, DEFAULT_DATE_TIME_START, DEFAULT_DATE_TIME_END } from "@/utils/formatTime";
 import { isCommitSelectModel } from "@/utils/sourceControl";
 import { getDefaultSubObject, removeSlash, displayEnvironment } from "@/utils/other";
+import { findMsBuildPath } from "@/utils/msbuildPath";
+import {
+  WPF_CLIENT_ARCH_OPTIONS,
+  findDuplicateWpfPublishPath,
+  findUnsupportedWpfArchTip,
+  getWpfArchClientPath,
+  getWpfPublishEntries,
+  normalizeWpfArch,
+} from "@/utils/wpfClientArch";
 import { useWorkstationStore } from "@/stores/workstation";
 
 // 定义子组件向父组件传值/事件
@@ -608,6 +683,8 @@ const state = reactive<FormDialogType<RowAppconfigType>>({
     solutionPath: null,
     dllMode: "全部",
     dllModeValue: null,
+    codeMode: null,
+    codeSourceId: null,
     buildMode: "Debug",
     configItemsJson: "",
     configItems: {
@@ -649,6 +726,8 @@ const state = reactive<FormDialogType<RowAppconfigType>>({
       isRebuild: 1,
       isBackup: 0,
       isNewVersion: false,
+      isPullLatest: 1,
+      isPreflight: 1,
     },
   },
   dialog: {
@@ -733,8 +812,38 @@ const onSlnFileChange = async () => {
   return true;
 };
 
+// 自动查找 MSBuild 路径
+const onFindMsBuildPath = async () => {
+  const result = await findMsBuildPath();
+  if (result.ok) {
+    state.ruleForm.msBuildPath = result.path;
+    ElMessage.success("MSBuild 路径查找成功！");
+  } else {
+    ElMessage.warning(result.msg);
+  }
+};
+
 // 是否 10.2+ 版本切换
 const onIsNewVersionChange = async (val: boolean) => {
+  // 切到旧版框架时，把已选的 arm64 发布路径改回 x64（旧版不支持 arm64）
+  if (!val) {
+    let coercedCount = 0;
+    const wpfServers = state.ruleForm.configItems.wpfClient.serverArr || [];
+    for (const wpfServer of wpfServers) {
+      const pathValues = wpfServer?.serverPathArr?.[0]?.value || [];
+      for (const pathValue of pathValues) {
+        if (normalizeWpfArch(pathValue.arch) === "arm64") {
+          pathValue.arch = "x64";
+          coercedCount++;
+        }
+      }
+    }
+    if (coercedCount > 0) {
+      ElMessage.warning(
+        `已把 ${coercedCount} 条 WpfClient 发布路径的类型从 arm64 改回 x64：旧版框架不支持 arm64`
+      );
+    }
+  }
   if (generateDirs.value && generateDirs.value.length > 0 && val) {
     const domainIndex = generateDirs.value.indexOf("Domain");
     if (domainIndex !== -1) {
@@ -760,6 +869,11 @@ const onIsNewVersionChange = async (val: boolean) => {
       generateDirs.value
     );
   }
+};
+
+// 获取代码方式切换：清空来源条目，避免 TFS/Git 主键混用
+const onCodeModeChange = () => {
+  state.ruleForm.codeSourceId = null;
 };
 
 // 获取dll方式切换
@@ -922,6 +1036,7 @@ const onWpfClientServerChange = async (val: number[]) => {
             {
               identity: "",
               path: "",
+              arch: "x64",
             },
           ],
         },
@@ -930,7 +1045,34 @@ const onWpfClientServerChange = async (val: number[]) => {
   }
 };
 
-// 存量兼容：旧单服务器配置归一化为多服务器结构
+// 旧版框架（.NET Framework）不支持 arm64，只有勾选「是否 10.2+」才给 arm64 选项
+const wpfArchOptions = computed(() =>
+  state.ruleForm.configItems.isNewVersion
+    ? WPF_CLIENT_ARCH_OPTIONS
+    : WPF_CLIENT_ARCH_OPTIONS.filter((item) => item.value === "x64")
+);
+
+// 新增 WpfClient 发布路径（类型 + 路径）
+const addWpfPublishPath = async (serverConfig: SelectServerType) => {
+  if (!serverConfig.serverPathArr || serverConfig.serverPathArr.length < 1) {
+    serverConfig.serverPathArr = [{ label: "", value: [] }];
+  }
+  if (!serverConfig.serverPathArr[0].value) serverConfig.serverPathArr[0].value = [];
+  serverConfig.serverPathArr[0].value.push({
+    identity: "",
+    path: "",
+    arch: "x64",
+  });
+};
+
+// 移除 WpfClient 发布路径（至少保留一条）
+const removeWpfPublishPath = async (serverConfig: SelectServerType, index: number) => {
+  const pathValues = serverConfig.serverPathArr?.[0]?.value;
+  if (!pathValues || pathValues.length <= 1) return;
+  pathValues.splice(index, 1);
+};
+
+// 存量兼容：旧单服务器配置归一化为多服务器结构 + WpfClient 发布路径补齐架构
 const normalizeWpfClientServer = (wpfClient: WpfClientConfigType) => {
   if (!wpfClient) return;
   // 旧数据可能没有 serverIds/serverArr 字段（serverId 为 null 时），先补齐为数组，
@@ -949,11 +1091,26 @@ const normalizeWpfClientServer = (wpfClient: WpfClientConfigType) => {
         serverPathArr: [
           {
             label: "",
-            value: [{ identity: "", path: wpfClient.serverPath || "" }],
+            value: [{ identity: "", path: wpfClient.serverPath || "", arch: "x64" }],
           },
         ],
       },
     ];
+  }
+  // 每条发布路径补齐类型，旧配置按 x64；没有任何路径时补一条空的
+  for (let i = 0; i < wpfClient.serverArr.length; i++) {
+    const wpfServer = wpfClient.serverArr[i];
+    if (!wpfServer.serverPathArr || wpfServer.serverPathArr.length < 1) {
+      wpfServer.serverPathArr = [{ label: "", value: [] }];
+    }
+    const pathValues = wpfServer.serverPathArr[0].value || [];
+    if (pathValues.length < 1) {
+      pathValues.push({ identity: "", path: "", arch: "x64" });
+    }
+    for (let j = 0; j < pathValues.length; j++) {
+      pathValues[j].arch = normalizeWpfArch(pathValues[j].arch);
+    }
+    wpfServer.serverPathArr[0].value = pathValues;
   }
 };
 
@@ -1236,6 +1393,8 @@ const onSelectGitModelChange = (val: "日期" | "变更集" | "commit" | "最近
 // 表单验证规则
 const formRules = reactive<FormRules>({
   projectId: [{ required: true, message: "请选择项目管理！", trigger: "change" }],
+  codeMode: [{ required: true, message: "请选择获取代码方式！", trigger: "change" }],
+  codeSourceId: [{ required: true, message: "请选择获取代码来源！", trigger: "change" }],
   dllMode: [{ required: true, message: "请选择获取dll方式！", trigger: "change" }],
   dllModeValue: [
     {
@@ -1291,6 +1450,8 @@ const formReset = () => {
   state.ruleForm = getDefaultSubObject(state.ruleForm);
   state.ruleForm.configItems.wpfClient.isCompress = null;
   state.ruleForm.dllMode = "全部";
+  state.ruleForm.codeMode = null;
+  state.ruleForm.codeSourceId = null;
   state.ruleForm.buildMode = "Debug";
   if (state.ruleForm.projectId == 0) state.ruleForm.projectId = null;
   if (state.ruleForm.environment == 0) state.ruleForm.environment = 1;
@@ -1310,6 +1471,8 @@ const formReset = () => {
   state.ruleForm.configItems.spcMonitor.serverIds = [];
   state.ruleForm.configItems.spcMonitor.serverArr = [];
   state.ruleForm.configItems.isRebuild = 1;
+  state.ruleForm.configItems.isPullLatest = 1;
+  state.ruleForm.configItems.isPreflight = 1;
   selectTfsItem.value = {
     id: null,
     tfsName: null,
@@ -1333,6 +1496,21 @@ const fillFormFromRow = (row: RowAppconfigType | any) => {
   // 以初始结构为底 merge：旧行缺新增字段时补默认值，避免模板取值出错
   state.ruleForm = _.merge(_.cloneDeep(pristineRuleForm), row);
   normalizeWpfClientServer(state.ruleForm.configItems.wpfClient);
+  // 获取代码来源：存量缺失/脏值按未配置处理
+  if (state.ruleForm.codeMode !== "TFS" && state.ruleForm.codeMode !== "Git") {
+    state.ruleForm.codeMode = null;
+    state.ruleForm.codeSourceId = null;
+  } else {
+    state.ruleForm.codeSourceId = state.ruleForm.codeSourceId ? Number(state.ruleForm.codeSourceId) : null;
+  }
+  // 存量配置没有[拉取最新代码]开关时按开启处理
+  if (state.ruleForm.configItems.isPullLatest === null || state.ruleForm.configItems.isPullLatest === undefined) {
+    state.ruleForm.configItems.isPullLatest = 1;
+  }
+  // 存量配置没有[发布前预检]开关时按开启处理
+  if (state.ruleForm.configItems.isPreflight === null || state.ruleForm.configItems.isPreflight === undefined) {
+    state.ruleForm.configItems.isPreflight = 1;
+  }
   generateDirs.value = [];
   if (state.ruleForm.configItems.wpfClient.generateDirJson) {
     try {
@@ -1564,6 +1742,8 @@ const syncValidatedDraft = () => {
     msBuildPath: state.ruleForm.msBuildPath,
     dllMode: state.ruleForm.dllMode,
     dllModeValue: state.ruleForm.dllModeValue,
+    codeMode: state.ruleForm.codeMode,
+    codeSourceId: state.ruleForm.codeSourceId,
     buildMode: state.ruleForm.buildMode,
     configItemsJson: state.ruleForm.configItemsJson,
     configItems: JSON.parse(JSON.stringify(state.ruleForm.configItems)),
@@ -1671,6 +1851,8 @@ const syncFromWorkstation = async () => {
       if (acDraft.buildMode) state.ruleForm.buildMode = acDraft.buildMode;
       if (acDraft.dllMode) state.ruleForm.dllMode = acDraft.dllMode;
       if (acDraft.dllModeValue !== undefined) state.ruleForm.dllModeValue = acDraft.dllModeValue;
+      if (acDraft.codeMode !== undefined) state.ruleForm.codeMode = acDraft.codeMode;
+      if (acDraft.codeSourceId !== undefined) state.ruleForm.codeSourceId = acDraft.codeSourceId;
       if (acDraft.msBuildPath !== undefined) state.ruleForm.msBuildPath = acDraft.msBuildPath;
       if (acDraft.configItems) {
         Object.assign(state.ruleForm.configItems, JSON.parse(JSON.stringify(acDraft.configItems)));
@@ -1759,6 +1941,24 @@ const syncFromWorkstation = async () => {
 // 工作台 Step 校验：复用原表单校验并同步至 workstation draft，同时落库到 t_app_config
 const validate = async (): Promise<boolean> => {
   if (!appconfigDialogFormRef.value) return false;
+  // WpfClient：同一服务器的多条发布路径不能写同一远端目录（zip 名固定，会互相覆盖）
+  const wpfEntries = getWpfPublishEntries(state.ruleForm.configItems.wpfClient);
+  const duplicateWpfPathTip = findDuplicateWpfPublishPath(wpfEntries);
+  if (duplicateWpfPathTip) {
+    activeTab.value = "WpfClient";
+    ElMessage.warning(duplicateWpfPathTip);
+    return false;
+  }
+  // 旧版框架不支持 arm64（RuntimeIdentifier 对 .NET Framework 无效）
+  const unsupportedWpfArchTip = findUnsupportedWpfArchTip(
+    wpfEntries,
+    state.ruleForm.configItems.isNewVersion
+  );
+  if (unsupportedWpfArchTip) {
+    activeTab.value = "WpfClient";
+    ElMessage.warning(unsupportedWpfArchTip);
+    return false;
+  }
   // 用回调式 validate 以拿到 fields，做 Tab 联动与精确定位
   const { valid, fields } = await new Promise<{ valid: boolean; fields?: any }>(resolve => {
     (appconfigDialogFormRef.value as any).validate((v: boolean, f: any) => resolve({ valid: v, fields: f }));
@@ -1859,12 +2059,35 @@ defineExpose({
   openDialog,
 });
 </script>
-<style lang="scss">
-.el-overlay .el-overlay-dialog .el-dialog .el-dialog__body {
-  padding: 0px !important;
-}
-</style>
 <style lang="scss" scoped>
+/* WpfClient 发布路径：类型 + 路径，一行一条 */
+.wpf-arch-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+
+  &:last-child {
+    margin-bottom: 0;
+  }
+}
+
+.wpf-arch-select {
+  flex: 0 0 110px;
+  width: 110px;
+}
+
+.wpf-arch-path-input {
+  flex: 1;
+}
+
+/* ARM64 产物目录提示 */
+.wpf-arch-tip {
+  padding-left: 135px;
+  color: #909399;
+  font-size: 12px;
+}
+
 .step-appconfig-toolbar {
   display: flex;
   justify-content: flex-end;
@@ -1876,6 +2099,28 @@ defineExpose({
 .step-appconfig-toolbar-hint {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+/* 开关并排：等宽等间距，紧凑排列不铺满整行（与应用配置弹窗一致） */
+.switch-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  // 表单一列 label 宽 100px（含 12px 右内边距），4 字 label 的文字起点即 100-12-56=32px；
+  // 这里让开关行整体右移同样距离，使「重新编译」与下方「备份路径」左边缘对齐
+  padding-left: 32px;
+
+  // 按内容自适应，避免固定宽度把开关挤到下一行
+  :deep(.el-form-item) {
+    flex: 0 0 auto;
+    margin-bottom: 0;
+
+    .el-form-item__label {
+      width: auto !important;
+      padding-right: 8px;
+    }
+  }
 }
 
 .form-item-env {

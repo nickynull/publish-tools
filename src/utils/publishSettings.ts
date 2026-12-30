@@ -9,6 +9,7 @@ const _default: RowSettingsType = {
     winCopyRetryInterval: 2,
     uploadRetryCount: 99,
     uploadRetryInterval: 3,
+    uploadIncrementalEnabled: 1,
     winServiceStartTimeout: 20,
     winServiceStopTimeout: 20,
     publishModuleOrder: 'WebApiHost,WebClient,ScheduleServer,WpfClient,SpcMonitor',
@@ -113,4 +114,14 @@ export function isStepPackWpfInGet(): boolean {
 export function isStepOneClickVisible(): boolean {
     const s = cached ?? defaultSettings();
     return Number(s.stepShowOneClick) !== 0;
+}
+
+/**
+ * 是否启用差异上传（发布前比对远端文件，只传变更）。
+ * 关闭后走全量覆盖上传：Rust 端 `force = true`，跳过远端比对与扫描。
+ * 同步读缓存，调用前应已 await loadPublishSettings()。
+ */
+export function isIncrementalUploadEnabled(): boolean {
+    const s = cached ?? defaultSettings();
+    return s.uploadIncrementalEnabled !== 0;
 }

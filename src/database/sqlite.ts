@@ -33,7 +33,9 @@ async function ensureSchema(database: Database) {
         dll_mode TEXT,
         dll_mode_value TEXT,
         config_items_json TEXT,
-        build_mode TEXT default 'Debug'
+        build_mode TEXT default 'Debug',
+        code_mode TEXT,
+        code_source_id INTEGER
     )`);
 
     await database.execute(`CREATE TABLE IF NOT EXISTS t_server (
@@ -110,9 +112,12 @@ async function ensureSchema(database: Database) {
         win_copy_retry_interval INTEGER DEFAULT 2,
         upload_retry_count INTEGER DEFAULT 99,
         upload_retry_interval INTEGER DEFAULT 3,
+        upload_incremental_enabled INTEGER DEFAULT 1,
         win_service_start_timeout INTEGER DEFAULT 20,
         win_service_stop_timeout INTEGER DEFAULT 20,
         publish_module_order TEXT DEFAULT 'WebApiHost,WebClient,ScheduleServer,WpfClient,SpcMonitor',
+        step_pack_wpf_in_get INTEGER DEFAULT 0,
+        step_show_one_click INTEGER DEFAULT 1,
         update_time TEXT
     )`);
 
@@ -189,6 +194,13 @@ async function ensureSchema(database: Database) {
     if (!columns.some((column) => column.name === "solution_path")) {
         await database.execute("ALTER TABLE t_app_config ADD COLUMN solution_path TEXT");
     }
+    // 获取代码来源（TFS/Git + 条目 id），存量配置为空，需显式配置
+    if (!columns.some((column) => column.name === "code_mode")) {
+        await database.execute("ALTER TABLE t_app_config ADD COLUMN code_mode TEXT");
+    }
+    if (!columns.some((column) => column.name === "code_source_id")) {
+        await database.execute("ALTER TABLE t_app_config ADD COLUMN code_source_id INTEGER");
+    }
 
     // t_server 加 SSH MCP 同步来源键（项目/环境/主机），有值 = 已纳管由远端管理，NULL = 本地自建
     const serverColumns = await database.select<{ name: string }[]>("PRAGMA table_info(t_server)");
@@ -257,6 +269,11 @@ async function ensureSchema(database: Database) {
     // t_settings 加「显示一键发布按钮」开关（项目发布(STEP)顶部平铺按钮区是否显示一键发布）
     if (!syncSettingsColumns.some((column) => column.name === "step_show_one_click")) {
         await database.execute("ALTER TABLE t_settings ADD COLUMN step_show_one_click INTEGER DEFAULT 1");
+    }
+
+    // t_settings 加差异上传开关（1 开：发布前比对远端文件，只传变更；0 关：每次全量覆盖）
+    if (!syncSettingsColumns.some((column) => column.name === "upload_incremental_enabled")) {
+        await database.execute("ALTER TABLE t_settings ADD COLUMN upload_incremental_enabled INTEGER DEFAULT 1");
     }
 
     // ========== 改列（服务重试列名由 stop_retry 统一为 retry，老库存在旧列则逐列重命名） ==========

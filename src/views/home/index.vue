@@ -112,6 +112,10 @@
               <div class="card-item-appconfig" v-if="state.publishData.appconfigData.dllMode">
                 <table class="table-appconfig" cellpadding="0" cellspacing="0">
                   <tr>
+                    <th>获取代码</th>
+                    <td colspan="3">{{ showCodeSource() }}</td>
+                  </tr>
+                  <tr>
                     <th>获取dll方式</th>
                     <td colspan="3">{{ showDllMode() }}</td>
                   </tr>
@@ -481,6 +485,10 @@
                             cellpadding="0" cellspacing="0" v-for="(serverVal, valIndex) in serverPath.value"
                             :key="valIndex">
                             <tr>
+                              <th>类型</th>
+                              <td>{{ normalizeWpfArch(serverVal.arch) }}</td>
+                            </tr>
+                            <tr>
                               <th>发布路径</th>
                               <td>{{ serverVal.path }}</td>
                             </tr>
@@ -623,6 +631,7 @@ import {
   onActivated,
   defineAsyncComponent,
   nextTick,
+  watch,
 } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import _ from "lodash";
@@ -641,6 +650,9 @@ import {
   getDefaultSubObject,
   displayOs,
   formatServiceLog,
+  formatSkippedFileLines,
+  saveEnvironmentToStorage,
+  restoreEnvironmentFromStorage,
 } from "@/utils/other";
 import { formatDate, getRecentDaysDateRange } from "@/utils/formatTime";
 import { isCommitSelectModel } from "@/utils/sourceControl";
@@ -660,7 +672,7 @@ import {
 import { sendNotification } from '@tauri-apps/plugin-notification';
 import mittBus from "@/utils/mitt";
 import { useSettingsDb } from "@/database/settings/index";
-import { loadPublishSettings, getRetryArgs } from "@/utils/publishSettings";
+import { loadPublishSettings, getRetryArgs, isIncrementalUploadEnabled } from "@/utils/publishSettings";
 import { pullLatestCode, isPullLatestEnabled } from "@/utils/sourceControl";
 import { takePendingMcpAction } from "@/utils/mcpPending";
 import { usePublishRecordDb, PUBLISH_RESULT } from "@/database/publishRecord";
@@ -690,6 +702,15 @@ import {
   buildServiceKey,
 } from "@/utils/publishSession";
 import { runPreflight } from "@/utils/preflight";
+import {
+  getWpfArchClientPath,
+  getWpfArchRuntimeIdentifier,
+  getWpfPublishEntries,
+  getWpfUsedArchs,
+  findDuplicateWpfPublishPath,
+  findUnsupportedWpfArchTip,
+  normalizeWpfArch,
+} from "@/utils/wpfClientArch";
 
 const SvgIcon = defineAsyncComponent(() => import("@/components/svgIcon/index.vue"));
 
@@ -914,6 +935,8 @@ const normalizeMcpAppconfig = (row: any): RowAppconfigType | null => {
     msBuildPath: row.ms_build_path || "",
     dllMode: row.dll_mode || "",
     dllModeValue: row.dll_mode_value || "",
+    codeMode: row.code_mode || null,
+    codeSourceId: row.code_source_id ? Number(row.code_source_id) : null,
     buildMode: row.build_mode || "Debug",
     configItemsJson,
     configItems,
@@ -1156,29 +1179,41 @@ const validateTfsLocalPath = async () => {
 };
 
 // 获取项目配置信息
+// WpfClient 按配置里实际用到的架构展开（arm64 与 x64 共用同一个 csproj，靠 RuntimeIdentifier 区分产物）
 const getConfigItemHosts = () => {
-  let projectHosts = [
+  const configItems = state.publishData.appconfigData.configItems;
+  let projectHosts: {
+    hostItem: CommonAppconfigType;
+    csprojFile: string;
+    arch?: WpfArchType;
+  }[] = [
     {
-      hostItem: state.publishData.appconfigData.configItems.webApiHost,
+      hostItem: configItems.webApiHost,
       csprojFile: "SIE.WebApiHost.csproj",
     },
     {
-      hostItem: state.publishData.appconfigData.configItems.scheduleServer,
+      hostItem: configItems.scheduleServer,
       csprojFile: "SIE.ScheduleServer.csproj",
     },
     {
-      hostItem: state.publishData.appconfigData.configItems.webClient,
+      hostItem: configItems.webClient,
       csprojFile: "WebClient.csproj",
     },
     {
-      hostItem: state.publishData.appconfigData.configItems.spcMonitor,
+      hostItem: configItems.spcMonitor,
       csprojFile: "SIE.SpcMonitor.csproj",
     },
-    {
-      hostItem: state.publishData.appconfigData.configItems.wpfClient,
-      csprojFile: "WpfClient.csproj",
-    },
   ];
+  // 未配置服务器/路径时按 x64 处理，保持改造前的编译行为
+  let wpfArchs = getWpfUsedArchs(configItems.wpfClient);
+  if (wpfArchs.length < 1) wpfArchs = ["x64"];
+  for (let i = 0; i < wpfArchs.length; i++) {
+    projectHosts.push({
+      hostItem: configItems.wpfClient,
+      csprojFile: "WpfClient.csproj",
+      arch: wpfArchs[i],
+    });
+  }
   return projectHosts.filter((item) => item.hostItem.clientPath);
 };
 
@@ -1889,7 +1924,8 @@ const publishBeforeBackup = async (id: number) => {
       );
       return false;
     }
-    printInfoLog(`备份 ${webApiHostName.value} 成功.`, "log-success");
+    printInfoLog(backupWebApiHostResult.msg, "log-success");
+    printSkippedBackupFiles(backupWebApiHostResult.data);
   }
 
   // 备份[ScheduleServer]
@@ -1914,7 +1950,8 @@ const publishBeforeBackup = async (id: number) => {
       );
       return false;
     }
-    printInfoLog(`备份 ${scheduleServerName.value} 成功.`, "log-success");
+    printInfoLog(backupScheduleServerResult.msg, "log-success");
+    printSkippedBackupFiles(backupScheduleServerResult.data);
   }
 
   // 备份[WebClient]
@@ -1936,7 +1973,8 @@ const publishBeforeBackup = async (id: number) => {
       );
       return false;
     }
-    printInfoLog(`备份 ${webClientName.value} 成功.`, "log-success");
+    printInfoLog(backupWebClientResult.msg, "log-success");
+    printSkippedBackupFiles(backupWebClientResult.data);
   }
 
   // 备份[WpfClient]
@@ -1958,7 +1996,8 @@ const publishBeforeBackup = async (id: number) => {
       );
       return false;
     }
-    printInfoLog(`备份 ${wpfClientName.value} 成功.`, "log-success");
+    printInfoLog(backupWpfClientResult.msg, "log-success");
+    printSkippedBackupFiles(backupWpfClientResult.data);
   }
 
   // 备份[SpcMonitor]
@@ -1980,7 +2019,8 @@ const publishBeforeBackup = async (id: number) => {
       );
       return false;
     }
-    printInfoLog(`备份 ${spcMonitorName.value} 成功.`, "log-success");
+    printInfoLog(backupSpcMonitorResult.msg, "log-success");
+    printSkippedBackupFiles(backupSpcMonitorResult.data);
   }
 
   let insertResult = await backupDb.insertBackup(backupData);
@@ -2153,64 +2193,68 @@ const newPublishWpfClient = async () => {
   }
   generateDirs = JSON.parse(wpfClientItem.generateDirJson);
 
-  // 存量兼容：旧单服务器配置归一化为多服务器结构（未经过 appconfigDialog 的旧数据）
-  if (
-    (!wpfClientItem.serverArr || wpfClientItem.serverArr.length < 1) &&
-    wpfClientItem.serverId
-  ) {
-    wpfClientItem.serverIds = [wpfClientItem.serverId];
-    wpfClientItem.serverArr = [
-      {
-        id: wpfClientItem.serverId,
-        name: wpfClientItem.serverName,
-        serverPathArr: [
-          {
-            label: "",
-            value: [{ identity: "", path: wpfClientItem.serverPath || "" }],
-          },
-        ],
-      },
-    ];
-  }
-  const wpfServerArr = wpfClientItem.serverArr || [];
-  if (wpfServerArr.length < 1) {
+  // 待发布条目：服务器 × 发布路径（含旧单服务器配置的归一化）
+  const wpfEntries = getWpfPublishEntries(wpfClientItem);
+  if (wpfEntries.length < 1) {
     printInfoLog(
       ` ${wpfClientName.value} 未选择服务或该服务器不存在，请检查.`,
       "log-error"
     );
     return false;
   }
+  if (wpfEntries.some((item) => !item.path)) {
+    printInfoLog(`服务[${wpfClientName.value}]未填写服务发布路径，请检查.`, "log-error");
+    return false;
+  }
+  // 同一服务器下多条路径不能写同一远端目录（zip 名固定，会互相覆盖）
+  const duplicatePathTip = findDuplicateWpfPublishPath(wpfEntries);
+  if (duplicatePathTip) {
+    printInfoLog(duplicatePathTip, "log-error");
+    return false;
+  }
+  // 旧版框架不支持 arm64（RuntimeIdentifier 对 .NET Framework 无效）
+  const unsupportedArchTip = findUnsupportedWpfArchTip(
+    wpfEntries,
+    state.publishData.appconfigData.configItems.isNewVersion
+  );
+  if (unsupportedArchTip) {
+    printInfoLog(unsupportedArchTip, "log-error");
+    return false;
+  }
 
-  // 遍历多台服务器逐个发布
-  for (let srvIdx = 0; srvIdx < wpfServerArr.length; srvIdx++) {
-    const wpfServer = wpfServerArr[srvIdx];
-    if (!wpfServer.id) {
-      printInfoLog(
-        ` ${wpfClientName.value} 未选择服务或该服务器不存在，请检查.`,
-        "log-error"
-      );
-      return false;
-    }
-    const serverInfo = await getServerDetail(wpfServer.id);
+  // 遍历服务器 × 发布路径逐个发布
+  for (let entryIdx = 0; entryIdx < wpfEntries.length; entryIdx++) {
+    const wpfEntry = wpfEntries[entryIdx];
+    const serverInfo = await getServerDetail(wpfEntry.serverId);
     if (!serverInfo) {
       printInfoLog(`服务[${wpfClientName.value}]不存在，请检查.`, "log-error");
       return false;
     }
-    const serverPath = wpfServer.serverPathArr?.[0]?.value?.[0]?.path;
-    if (!serverPath) {
-      printInfoLog(`服务[${wpfClientName.value}]未填写服务发布路径，请检查.`, "log-error");
-      return false;
-    }
-    const serverName = wpfServer.name || "";
+    const serverPath = wpfEntry.path;
+    const serverName = wpfEntry.serverName || "";
+    const arch = wpfEntry.arch;
+    const clientPath = wpfEntry.clientPath;
+    const serviceLabel = `${wpfClientName.value}[${arch}]`;
     const uName = serverInfo.account;
     const uPwd = serverInfo.pwd;
     const serverAddress = `${serverInfo.ip}:${serverInfo.port}`;
-    const logPrefix = formatServiceLog(serverInfo.name, serverInfo.ip, wpfClientName.value, serverName || "");
+    const logPrefix = formatServiceLog(serverInfo.name, serverInfo.ip, serviceLabel, serverName || "");
 
-    printInfoLog(`发布 ${wpfClientName.value} 服务[${serverName}]中，请稍等！`);
+    // 产物目录必须存在（典型场景：配了 arm64 路径但没编译）
+    const clientPathExistsResult = await cmdInvoke("exists", { path: clientPath });
+    if (clientPathExistsResult.code !== 0) {
+      printInfoLog(`客户端产物目录不存在：${clientPath}，请先编译。`, "log-error");
+      return false;
+    }
 
-    // 创建一个临时发布目录（按服务器隔离）
-    const tempPublishDir = `${projectAssemblyOutPath.value}/${wpfClientName.value}/tempPublish_${wpfServer.id}`;
+    printInfoLog(`发布 ${serviceLabel} 服务[${serverName}]中，请稍等！`);
+
+    // 创建一个临时发布目录（按服务器 + 架构隔离，同架构多条路径再追加序号）
+    const sameGroupCount = wpfEntries
+      .slice(0, entryIdx)
+      .filter((item) => item.serverId === wpfEntry.serverId && item.arch === arch).length;
+    const tempPublishDir = `${projectAssemblyOutPath.value}/${wpfClientName.value}/tempPublish_${wpfEntry.serverId}_${arch}${sameGroupCount > 0 ? `_${sameGroupCount}` : ""
+      }`;
     const tempPublishDirExists = await cmdInvoke("exists", {
       path: tempPublishDir,
     });
@@ -2291,7 +2335,7 @@ const newPublishWpfClient = async () => {
       });
 
       // 将生成的文件复制到[临时发布目录]
-      let sourcePath = `${removeSlash(wpfClientItem.clientPath)}/${dirName}`;
+      let sourcePath = `${removeSlash(clientPath)}/${dirName}`;
       let destinationPath = `${removeSlash(tempPublishDir)}/${dirName}`;
       const copyResult = await cmdInvoke("copy_path", {
         source: sourcePath,
@@ -2405,64 +2449,68 @@ const publishWpfClient = async () => {
   }
   generateDirs = JSON.parse(wpfClientItem.generateDirJson);
 
-  // 存量兼容：旧单服务器配置归一化为多服务器结构（未经过 appconfigDialog 的旧数据）
-  if (
-    (!wpfClientItem.serverArr || wpfClientItem.serverArr.length < 1) &&
-    wpfClientItem.serverId
-  ) {
-    wpfClientItem.serverIds = [wpfClientItem.serverId];
-    wpfClientItem.serverArr = [
-      {
-        id: wpfClientItem.serverId,
-        name: wpfClientItem.serverName,
-        serverPathArr: [
-          {
-            label: "",
-            value: [{ identity: "", path: wpfClientItem.serverPath || "" }],
-          },
-        ],
-      },
-    ];
-  }
-  const wpfServerArr = wpfClientItem.serverArr || [];
-  if (wpfServerArr.length < 1) {
+  // 待发布条目：服务器 × 发布路径（含旧单服务器配置的归一化）
+  const wpfEntries = getWpfPublishEntries(wpfClientItem);
+  if (wpfEntries.length < 1) {
     printInfoLog(
       ` ${wpfClientName.value} 未选择服务或该服务器不存在，请检查.`,
       "log-error"
     );
     return false;
   }
+  if (wpfEntries.some((item) => !item.path)) {
+    printInfoLog(`服务[${wpfClientName.value}]未填写服务发布路径，请检查.`, "log-error");
+    return false;
+  }
+  // 同一服务器下多条路径不能写同一远端目录（zip 名固定，会互相覆盖）
+  const duplicatePathTip = findDuplicateWpfPublishPath(wpfEntries);
+  if (duplicatePathTip) {
+    printInfoLog(duplicatePathTip, "log-error");
+    return false;
+  }
+  // 旧版框架不支持 arm64（RuntimeIdentifier 对 .NET Framework 无效）
+  const unsupportedArchTip = findUnsupportedWpfArchTip(
+    wpfEntries,
+    state.publishData.appconfigData.configItems.isNewVersion
+  );
+  if (unsupportedArchTip) {
+    printInfoLog(unsupportedArchTip, "log-error");
+    return false;
+  }
 
-  // 遍历多台服务器逐个发布
-  for (let srvIdx = 0; srvIdx < wpfServerArr.length; srvIdx++) {
-    const wpfServer = wpfServerArr[srvIdx];
-    if (!wpfServer.id) {
-      printInfoLog(
-        ` ${wpfClientName.value} 未选择服务或该服务器不存在，请检查.`,
-        "log-error"
-      );
-      return false;
-    }
-    const serverInfo = await getServerDetail(wpfServer.id);
+  // 遍历服务器 × 发布路径逐个发布
+  for (let entryIdx = 0; entryIdx < wpfEntries.length; entryIdx++) {
+    const wpfEntry = wpfEntries[entryIdx];
+    const serverInfo = await getServerDetail(wpfEntry.serverId);
     if (!serverInfo) {
       printInfoLog(`服务[${wpfClientName.value}]不存在，请检查.`, "log-error");
       return false;
     }
-    const serverPath = wpfServer.serverPathArr?.[0]?.value?.[0]?.path;
-    if (!serverPath) {
-      printInfoLog(`服务[${wpfClientName.value}]未填写服务发布路径，请检查.`, "log-error");
-      return false;
-    }
-    const serverName = wpfServer.name || "";
+    const serverPath = wpfEntry.path;
+    const serverName = wpfEntry.serverName || "";
+    const arch = wpfEntry.arch;
+    const clientPath = wpfEntry.clientPath;
+    const serviceLabel = `${wpfClientName.value}[${arch}]`;
     const uName = serverInfo.account;
     const uPwd = serverInfo.pwd;
     const serverAddress = `${serverInfo.ip}:${serverInfo.port}`;
-    const logPrefix = formatServiceLog(serverInfo.name, serverInfo.ip, wpfClientName.value, serverName || "");
+    const logPrefix = formatServiceLog(serverInfo.name, serverInfo.ip, serviceLabel, serverName || "");
 
-    printInfoLog(`发布 ${wpfClientName.value} 服务[${serverName}]中，请稍等！`);
+    // 产物目录必须存在（典型场景：配了 arm64 路径但没编译）
+    const clientPathExistsResult = await cmdInvoke("exists", { path: clientPath });
+    if (clientPathExistsResult.code !== 0) {
+      printInfoLog(`客户端产物目录不存在：${clientPath}，请先编译。`, "log-error");
+      return false;
+    }
 
-    // 创建一个临时发布目录（按服务器隔离）
-    const tempPublishDir = `${projectAssemblyOutPath.value}/${wpfClientName.value}/tempPublish_${wpfServer.id}`;
+    printInfoLog(`发布 ${serviceLabel} 服务[${serverName}]中，请稍等！`);
+
+    // 创建一个临时发布目录（按服务器 + 架构隔离，同架构多条路径再追加序号）
+    const sameGroupCount = wpfEntries
+      .slice(0, entryIdx)
+      .filter((item) => item.serverId === wpfEntry.serverId && item.arch === arch).length;
+    const tempPublishDir = `${projectAssemblyOutPath.value}/${wpfClientName.value}/tempPublish_${wpfEntry.serverId}_${arch}${sameGroupCount > 0 ? `_${sameGroupCount}` : ""
+      }`;
     const tempPublishDirExists = await cmdInvoke("exists", {
       path: tempPublishDir,
     });
@@ -2545,7 +2593,7 @@ const publishWpfClient = async () => {
       const dirName = fileName.replace(".zip", "");
       if (dirName == "Plugins") {
         // Domain
-        const sourceDomainPath = `${removeSlash(wpfClientItem.clientPath)}/Domain`;
+        const sourceDomainPath = `${removeSlash(clientPath)}/Domain`;
         const destinationDomainPath = `${removeSlash(tempPublishDir)}/Domain`;
         const copyDomainResult = await cmdInvoke("copy_path", {
           source: sourceDomainPath,
@@ -2558,7 +2606,7 @@ const publishWpfClient = async () => {
         }
 
         // UI
-        const sourceUiPath = `${removeSlash(wpfClientItem.clientPath)}/UI`;
+        const sourceUiPath = `${removeSlash(clientPath)}/UI`;
         const destinationUiPath = `${removeSlash(tempPublishDir)}/UI`;
         const copyUiResult = await cmdInvoke("copy_path", {
           source: sourceUiPath,
@@ -2603,7 +2651,7 @@ const publishWpfClient = async () => {
           "log-success"
         );
       } else {
-        let sourcePath = `${removeSlash(wpfClientItem.clientPath)}/${dirName}`;
+        let sourcePath = `${removeSlash(clientPath)}/${dirName}`;
         let destinationPath = `${removeSlash(tempPublishDir)}/${dirName}`;
         const copyResult = await cmdInvoke("copy_path", {
           source: sourcePath,
@@ -2805,7 +2853,7 @@ const doServerPublishInstance = async (
   }
   printInfoLog(`${logPrefix} 已关闭.`, "log-success");
 
-  /* 2.增量上传到服务器 */
+  /* 2.上传到服务器（差异上传/全量覆盖由设置页决定） */
   const currLogIndex = printInfoLog(`${logPrefix} 正在上传文件...`);
   const localPath = projectAssemblyOutPath.value + "/" + serverName;
   const remotePath = removeSlash(serverPathVal.path as string);
@@ -2831,10 +2879,18 @@ const doServerPublishInstance = async (
   }
   await checkCanContinueHome();
   const uploadStats = uploadResult.data;
-  printInfoLog(
-    `${logPrefix} 已上传 ${uploadStats.uploaded} 个文件（共 ${uploadStats.total} 个，跳过未变更 ${uploadStats.skipped} 个，传输 ${formatFileSize(uploadStats.bytes)}，比对耗时 ${formatElapsed(uploadStats.scanMs)}，传输耗时 ${formatElapsed(uploadStats.transferMs)}）.`,
-    "log-success"
-  );
+  // 全量模式没有比对环节，日志不再输出「跳过未变更 / 比对耗时」，避免误导
+  if (isIncrementalUploadEnabled()) {
+    printInfoLog(
+      `${logPrefix} 已上传 ${uploadStats.uploaded} 个文件（共 ${uploadStats.total} 个，跳过未变更 ${uploadStats.skipped} 个，传输 ${formatFileSize(uploadStats.bytes)}，比对耗时 ${formatElapsed(uploadStats.scanMs)}，传输耗时 ${formatElapsed(uploadStats.transferMs)}）.`,
+      "log-success"
+    );
+  } else {
+    printInfoLog(
+      `${logPrefix} 已全量上传 ${uploadStats.uploaded} 个文件（共 ${uploadStats.total} 个，传输 ${formatFileSize(uploadStats.bytes)}，传输耗时 ${formatElapsed(uploadStats.transferMs)}）.`,
+      "log-success"
+    );
+  }
 
   /* 3.启动服务 */
   printInfoLog(`${logPrefix} 正在启动.`);
@@ -2864,8 +2920,9 @@ const doServerPublishInstance = async (
 };
 
 /**
- * 增量上传本地目录到服务器（一次调用传输整个目录）
- * 未变更文件（大小一致且远端修改时间不早于本地）自动跳过
+ * 上传本地目录到服务器（一次调用传输整个目录）
+ * 差异上传开启时，未变更文件（大小一致且远端修改时间不早于本地）自动跳过；
+ * 关闭时全量覆盖上传，不做比对
  * @param args 上传参数（logIndex 用于在日志区实时回报进度）
  */
 const syncDirToServer = async (args: {
@@ -2884,7 +2941,8 @@ const syncDirToServer = async (args: {
     username: args.username,
     password: args.password,
     server: args.server,
-    force: false,
+    // 差异上传关闭时走全量覆盖：Rust 端跳过远端比对与扫描
+    force: !isIncrementalUploadEnabled(),
   };
   let unlisten: UnlistenFn | null = null;
   try {
@@ -3082,18 +3140,24 @@ const buildProjects = async () => {
     const projectHost = projectHosts[i];
     if (!projectHost.hostItem.clientPath) continue;
 
-    // 删除生成目录
+    // 产物目录：x64 就是配置里的生成路径，arm64 为 win-arm64 子目录
+    const arch = projectHost.arch;
+    const productPath = arch
+      ? getWpfArchClientPath(projectHost.hostItem.clientPath, arch)
+      : projectHost.hostItem.clientPath;
+    // 删除生成目录（只删本架构的目录，arm64 不能删父目录否则会连 x64 产物一起删掉）
     const clientPathExists = await cmdInvoke("exists", {
-      path: projectHost.hostItem.clientPath,
+      path: productPath,
     });
     if (clientPathExists.code === 0) {
       await cmdInvoke("delete_paths", {
-        paths: [projectHost.hostItem.clientPath],
+        paths: [productPath],
       });
     }
 
     // 编译中
-    printInfoLog(`正在编译 ${projectHost.csprojFile} 项目.`);
+    const archLabel = arch && arch !== "x64" ? `（${arch}）` : "";
+    printInfoLog(`正在编译 ${projectHost.csprojFile} 项目${archLabel}.`);
     let clientPath = projectHost.hostItem.clientPath.split("bin")[0];
     let webApiHostPath = `${removeSlash(clientPath)}/${projectHost.csprojFile}`;
     const buildResult = await cmdInvoke("build_project_release", {
@@ -3101,14 +3165,15 @@ const buildProjects = async () => {
       msbuildPath: msBuildPath,
       isRebuild,
       buildMode: state.publishData.appconfigData.buildMode || "Release",
+      runtimeIdentifier: arch ? getWpfArchRuntimeIdentifier(arch) : null,
     });
 
     // 编译结果
     if (buildResult.code === 0) {
-      printInfoLog(`编译 ${projectHost.csprojFile} 成功.`, "log-success");
+      printInfoLog(`编译 ${projectHost.csprojFile} 项目${archLabel} 成功.`, "log-success");
     } else {
       printInfoLog(
-        `编译 ${projectHost.csprojFile} 失败：${buildResult.data}`,
+        `编译 ${projectHost.csprojFile} 项目${archLabel} 失败：${buildResult.data}`,
         "log-error"
       );
       isSuccess = false;
@@ -3187,24 +3252,32 @@ const getApplicationAssemblys = async (isOpenDir: boolean = false) => {
     if (!copySpcMonitorResult) isSuccess = false;
   }
 
-  // 获取[WpfClient]应用程序集
-  if (state.publishData.appconfigData.configItems.wpfClient.clientPath) {
-    let copyWpfClientResult = false;
-    if (state.publishData.appconfigData.configItems.isNewVersion) {
-      // 新版
-      copyWpfClientResult = await newCopyWpfAssemblyFile(
-        projectOutPath,
-        state.publishData.appconfigData.configItems.wpfClient
-      );
-    } else {
-      // 旧版
-      copyWpfClientResult = await copyWpfAssemblyFile(
-        projectOutPath,
-        state.publishData.appconfigData.configItems.wpfClient
-      );
-    }
+  // 获取[WpfClient]应用程序集（按配置里实际用到的架构逐个获取）
+  const wpfClientConfig = state.publishData.appconfigData.configItems.wpfClient;
+  if (wpfClientConfig.clientPath) {
+    let wpfArchs = getWpfUsedArchs(wpfClientConfig);
+    if (wpfArchs.length < 1) wpfArchs = ["x64"];
+    for (let i = 0; i < wpfArchs.length; i++) {
+      const arch = wpfArchs[i];
+      let copyWpfClientResult = false;
+      if (state.publishData.appconfigData.configItems.isNewVersion) {
+        // 新版
+        copyWpfClientResult = await newCopyWpfAssemblyFile(
+          projectOutPath,
+          wpfClientConfig,
+          arch
+        );
+      } else {
+        // 旧版
+        copyWpfClientResult = await copyWpfAssemblyFile(
+          projectOutPath,
+          wpfClientConfig,
+          arch
+        );
+      }
 
-    if (!copyWpfClientResult) isSuccess = false;
+      if (!copyWpfClientResult) isSuccess = false;
+    }
   }
 
   printInfoLog("获取程序集结束。");
@@ -3268,12 +3341,16 @@ const getDllModePatterns = () => {
 // [新]复制Wpf应用程序集[文件]
 const newCopyWpfAssemblyFile = async (
   projectOutPath: string,
-  appConfig: WpfClientConfigType
+  appConfig: WpfClientConfigType,
+  arch: WpfArchType = "x64"
 ) => {
-  printInfoLog(`正在获取 ${wpfClientName.value} 程序集.`);
+  const archLabel = arch === "x64" ? "" : `（${arch}）`;
+  printInfoLog(`正在获取 ${wpfClientName.value} 程序集${archLabel}.`);
+  // 本架构的客户端产物目录（arm64 为 win-arm64 子目录）
+  const archClientPath = getWpfArchClientPath(appConfig.clientPath, arch);
 
   // 删除项目输出目录
-  let outPath = `${projectOutPath}/${wpfClientName.value}`;
+  let outPath = `${projectOutPath}/${wpfClientName.value}/${arch}`;
   const projectOutPathExists = await cmdInvoke("exists", {
     path: outPath,
   });
@@ -3290,7 +3367,7 @@ const newCopyWpfAssemblyFile = async (
     printInfoLog(`创建目录失败：${outPath}`, "log-error");
     return false;
   }
-  if (!appConfig.clientPath) {
+  if (!archClientPath) {
     printInfoLog(`${wpfClientName.value} 的[客户端生成路径]未配置，请检查.`, "log-error");
     return false;
   }
@@ -3306,7 +3383,7 @@ const newCopyWpfAssemblyFile = async (
     for (let i = 0; i < generateDirArr.length; i++) {
       const generateDir = generateDirArr[i];
       // 验证目录是否存在
-      const dirPath = `${removeSlash(appConfig.clientPath)}/${generateDir}`;
+      const dirPath = `${removeSlash(archClientPath)}/${generateDir}`;
       if (generateDir == "Plugins" || generateDir == "Lib") {
         await cmdInvoke("delete_paths", {
           paths: [dirPath],
@@ -3314,7 +3391,7 @@ const newCopyWpfAssemblyFile = async (
         await createDir(dirPath);
         let cmdName = generateDir == "Plugins" ? "copy_sie_dlls" : "copy_non_sie_dlls";
         let copyDllFileResult = await cmdInvoke(cmdName, {
-          srcDir: removeSlash(appConfig.clientPath),
+          srcDir: removeSlash(archClientPath),
           destDir: dirPath,
         });
         if (copyDllFileResult.code !== 0) {
@@ -3416,7 +3493,7 @@ const newCopyWpfAssemblyFile = async (
 
       let compressFileArr = JSON.parse(appConfig.compressFileJson);
       if (compressFileArr.includes("Plugins.zip")) {
-        const pluginsPath = `${removeSlash(appConfig.clientPath)}/Plugins`;
+        const pluginsPath = `${removeSlash(archClientPath)}/Plugins`;
         const pluginsZipResult = await cmdInvoke("zip_dir", {
           srcDir: pluginsPath,
           dstFile: `${outPath}/Plugins.zip`,
@@ -3428,7 +3505,7 @@ const newCopyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Lib.zip")) {
-        const libPath = `${removeSlash(appConfig.clientPath)}/Lib`;
+        const libPath = `${removeSlash(archClientPath)}/Lib`;
         const libZipResult = await cmdInvoke("zip_dir", {
           srcDir: libPath,
           dstFile: `${outPath}/Lib.zip`,
@@ -3441,14 +3518,14 @@ const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("runtimes.zip")) {
         const tempRuntimesPath = `${removeSlash(
-          appConfig.clientPath
+          archClientPath
         )}/tmp_runtimes/runtimes`;
         await cmdInvoke("delete_paths", {
           paths: [tempRuntimesPath],
         });
         await createDir(tempRuntimesPath);
 
-        const addRuntimesPath = `${removeSlash(appConfig.clientPath)}/runtimes`;
+        const addRuntimesPath = `${removeSlash(archClientPath)}/runtimes`;
         await cmdInvoke("copy_path", {
           source: addRuntimesPath,
           destination: tempRuntimesPath,
@@ -3456,7 +3533,7 @@ const newCopyWpfAssemblyFile = async (
         });
 
         const zipRuntimesResult = await cmdInvoke("zip_dir", {
-          srcDir: `${removeSlash(appConfig.clientPath)}/tmp_runtimes`,
+          srcDir: `${removeSlash(archClientPath)}/tmp_runtimes`,
           dstFile: `${outPath}/runtimes.zip`,
         });
         if (zipRuntimesResult.code !== 0) {
@@ -3470,7 +3547,7 @@ const newCopyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("AddIns.zip")) {
-        const addInsPath = `${removeSlash(appConfig.clientPath)}/AddIns`;
+        const addInsPath = `${removeSlash(archClientPath)}/AddIns`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [addInsPath],
           dstFile: `${outPath}/AddIns.zip`,
@@ -3485,7 +3562,7 @@ const newCopyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Localization.zip")) {
-        const localizationPath = `${removeSlash(appConfig.clientPath)}/Localization`;
+        const localizationPath = `${removeSlash(archClientPath)}/Localization`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [localizationPath],
           dstFile: `${outPath}/Localization.zip`,
@@ -3500,7 +3577,7 @@ const newCopyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Templates.zip")) {
-        const templatesPath = `${removeSlash(appConfig.clientPath)}/Templates`;
+        const templatesPath = `${removeSlash(archClientPath)}/Templates`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [templatesPath],
           dstFile: `${outPath}/Templates.zip`,
@@ -3516,7 +3593,7 @@ const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Config.zip")) {
         // 将log4net.config、SIE.MOM.deps.json、SIE.MOM.runtimeconfig.json、RazorTemplate.txt、appsettings.json打包 -->  Config.zip
-        const log4netConfigFile = `${removeSlash(appConfig.clientPath)}/log4net.config`;
+        const log4netConfigFile = `${removeSlash(archClientPath)}/log4net.config`;
         const log4netConfigFileExists = await cmdInvoke("exists", {
           path: log4netConfigFile,
         });
@@ -3528,7 +3605,7 @@ const newCopyWpfAssemblyFile = async (
           return false;
         }
 
-        const sieMomDepsFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.deps.json`;
+        const sieMomDepsFile = `${removeSlash(archClientPath)}/SIE.MOM.deps.json`;
         const sieMomDepsFileExists = await cmdInvoke("exists", {
           path: sieMomDepsFile,
         });
@@ -3541,7 +3618,7 @@ const newCopyWpfAssemblyFile = async (
         }
 
         const sieMomRuntimeconfigFile = `${removeSlash(
-          appConfig.clientPath
+          archClientPath
         )}/SIE.MOM.runtimeconfig.json`;
         const sieMomRuntimeconfigFileExists = await cmdInvoke("exists", {
           path: sieMomRuntimeconfigFile,
@@ -3555,7 +3632,7 @@ const newCopyWpfAssemblyFile = async (
         }
 
         const sieMomRazorTemplateFile = `${removeSlash(
-          appConfig.clientPath
+          archClientPath
         )}/RazorTemplate.txt`;
         const sieMomRazorTemplateFileExists = await cmdInvoke("exists", {
           path: sieMomRazorTemplateFile,
@@ -3568,7 +3645,7 @@ const newCopyWpfAssemblyFile = async (
           return false;
         }
 
-        const appsettingsFile = `${removeSlash(appConfig.clientPath)}/appsettings.json`;
+        const appsettingsFile = `${removeSlash(archClientPath)}/appsettings.json`;
         const appsettingsFileExists = await cmdInvoke("exists", {
           path: appsettingsFile,
         });
@@ -3601,21 +3678,21 @@ const newCopyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Main.zip")) {
         // 将SIE.dll、SIE.MOM.exe、SIE.Wpf.dll打包 -->  Main.zip
-        const sieDllFile = `${removeSlash(appConfig.clientPath)}/SIE.dll`;
+        const sieDllFile = `${removeSlash(archClientPath)}/SIE.dll`;
         const sieDllFileExists = await cmdInvoke("exists", { path: sieDllFile });
         if (sieDllFileExists.code !== 0) {
           printInfoLog("未找到SIE.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const sieMomExeFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.exe`;
+        const sieMomExeFile = `${removeSlash(archClientPath)}/SIE.MOM.exe`;
         const sieMomExeFileExists = await cmdInvoke("exists", { path: sieMomExeFile });
         if (sieMomExeFileExists.code !== 0) {
           printInfoLog("未找到SIE.MOM.exe文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const sieWpfDllFile = `${removeSlash(appConfig.clientPath)}/SIE.Wpf.dll`;
+        const sieWpfDllFile = `${removeSlash(archClientPath)}/SIE.Wpf.dll`;
         const sieWpfDllFileExists = await cmdInvoke("exists", { path: sieWpfDllFile });
         if (sieWpfDllFileExists.code !== 0) {
           printInfoLog("未找到SIE.Wpf.dll文件，请检查路径或编译项目试试.", "log-error");
@@ -3646,12 +3723,16 @@ const newCopyWpfAssemblyFile = async (
 // 复制Wpf应用程序集[文件]
 const copyWpfAssemblyFile = async (
   projectOutPath: string,
-  appConfig: WpfClientConfigType
+  appConfig: WpfClientConfigType,
+  arch: WpfArchType = "x64"
 ) => {
-  printInfoLog(`正在获取 ${wpfClientName.value} 程序集.`);
+  const archLabel = arch === "x64" ? "" : `（${arch}）`;
+  printInfoLog(`正在获取 ${wpfClientName.value} 程序集${archLabel}.`);
+  // 本架构的客户端产物目录（arm64 为 win-arm64 子目录）
+  const archClientPath = getWpfArchClientPath(appConfig.clientPath, arch);
 
   // 删除项目输出目录
-  let outPath = `${projectOutPath}/${wpfClientName.value}`;
+  let outPath = `${projectOutPath}/${wpfClientName.value}/${arch}`;
   const projectOutPathExists = await cmdInvoke("exists", {
     path: outPath,
   });
@@ -3668,7 +3749,7 @@ const copyWpfAssemblyFile = async (
     printInfoLog(`创建目录失败：${outPath}`, "log-error");
     return false;
   }
-  if (!appConfig.clientPath) {
+  if (!archClientPath) {
     printInfoLog(`${wpfClientName.value} 的[客户端生成路径]未配置，请检查.`, "log-error");
     return false;
   }
@@ -3684,7 +3765,7 @@ const copyWpfAssemblyFile = async (
     for (let i = 0; i < generateDirArr.length; i++) {
       const generateDir = generateDirArr[i];
       // 验证目录是否存在
-      const dirPath = `${removeSlash(appConfig.clientPath)}/${generateDir}`;
+      const dirPath = `${removeSlash(archClientPath)}/${generateDir}`;
       const dirPathExists = await cmdInvoke("exists", { path: dirPath });
       if (dirPathExists.code !== 0) {
         printInfoLog(`${generateDir}目录不存在，请检查路径或编译项目试试.`, "log-error");
@@ -3775,8 +3856,8 @@ const copyWpfAssemblyFile = async (
       }
       let compressFileArr = JSON.parse(appConfig.compressFileJson);
       if (compressFileArr.includes("Plugins.zip")) {
-        const domainPath = `${removeSlash(appConfig.clientPath)}/Domain`;
-        const uiPath = `${removeSlash(appConfig.clientPath)}/UI`;
+        const domainPath = `${removeSlash(archClientPath)}/Domain`;
+        const uiPath = `${removeSlash(archClientPath)}/UI`;
         const compressePluginsResult = await cmdInvoke("compress_zip", {
           filePaths: [domainPath, uiPath],
           dstFile: `${outPath}/Plugins.zip`,
@@ -3791,7 +3872,7 @@ const copyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("AddIns.zip")) {
-        const addInsPath = `${removeSlash(appConfig.clientPath)}/AddIns`;
+        const addInsPath = `${removeSlash(archClientPath)}/AddIns`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [addInsPath],
           dstFile: `${outPath}/AddIns.zip`,
@@ -3806,7 +3887,7 @@ const copyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Lib.zip")) {
-        const libPath = `${removeSlash(appConfig.clientPath)}/Lib`;
+        const libPath = `${removeSlash(archClientPath)}/Lib`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [libPath],
           dstFile: `${outPath}/Lib.zip`,
@@ -3818,7 +3899,7 @@ const copyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Localization.zip")) {
-        const localizationPath = `${removeSlash(appConfig.clientPath)}/Localization`;
+        const localizationPath = `${removeSlash(archClientPath)}/Localization`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [localizationPath],
           dstFile: `${outPath}/Localization.zip`,
@@ -3833,7 +3914,7 @@ const copyWpfAssemblyFile = async (
       }
 
       if (compressFileArr.includes("Templates.zip")) {
-        const templatesPath = `${removeSlash(appConfig.clientPath)}/Templates`;
+        const templatesPath = `${removeSlash(archClientPath)}/Templates`;
         const compresseAddInsResult = await cmdInvoke("compress_zip", {
           filePaths: [templatesPath],
           dstFile: `${outPath}/Templates.zip`,
@@ -3849,7 +3930,7 @@ const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Config.zip")) {
         // 将log4net.config、SIE.MOM.exe.config、appsettings.json打包 -->  Config.zip
-        const log4netConfigFile = `${removeSlash(appConfig.clientPath)}/log4net.config`;
+        const log4netConfigFile = `${removeSlash(archClientPath)}/log4net.config`;
         const log4netConfigFileExists = await cmdInvoke("exists", {
           path: log4netConfigFile,
         });
@@ -3862,7 +3943,7 @@ const copyWpfAssemblyFile = async (
         }
 
         const sieMomExeConfigFile = `${removeSlash(
-          appConfig.clientPath
+          archClientPath
         )}/SIE.MOM.exe.config`;
         const sieMomExeConfigFileExists = await cmdInvoke("exists", {
           path: sieMomExeConfigFile,
@@ -3875,7 +3956,7 @@ const copyWpfAssemblyFile = async (
           return false;
         }
 
-        const appsettingsFile = `${removeSlash(appConfig.clientPath)}/appsettings.json`;
+        const appsettingsFile = `${removeSlash(archClientPath)}/appsettings.json`;
         const appsettingsFileExists = await cmdInvoke("exists", {
           path: appsettingsFile,
         });
@@ -3902,21 +3983,21 @@ const copyWpfAssemblyFile = async (
 
       if (compressFileArr.includes("Main.zip")) {
         // 将SIE.dll、SIE.MOM.exe、SIE.Wpf.dll打包 -->  Main.zip
-        const sieDllFile = `${removeSlash(appConfig.clientPath)}/SIE.dll`;
+        const sieDllFile = `${removeSlash(archClientPath)}/SIE.dll`;
         const sieDllFileExists = await cmdInvoke("exists", { path: sieDllFile });
         if (sieDllFileExists.code !== 0) {
           printInfoLog("未找到SIE.dll文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const sieMomExeFile = `${removeSlash(appConfig.clientPath)}/SIE.MOM.exe`;
+        const sieMomExeFile = `${removeSlash(archClientPath)}/SIE.MOM.exe`;
         const sieMomExeFileExists = await cmdInvoke("exists", { path: sieMomExeFile });
         if (sieMomExeFileExists.code !== 0) {
           printInfoLog("未找到SIE.MOM.exe文件，请检查路径或编译项目试试.", "log-error");
           return false;
         }
 
-        const sieWpfDllFile = `${removeSlash(appConfig.clientPath)}/SIE.Wpf.dll`;
+        const sieWpfDllFile = `${removeSlash(archClientPath)}/SIE.Wpf.dll`;
         const sieWpfDllFileExists = await cmdInvoke("exists", { path: sieWpfDllFile });
         if (sieWpfDllFileExists.code !== 0) {
           printInfoLog("未找到SIE.Wpf.dll文件，请检查路径或编译项目试试.", "log-error");
@@ -4534,26 +4615,44 @@ const getPublishAppconfigs = async () => {
   }
 };
 
-// 保存环境选择到本地存储
-const saveEnvironmentToStorage = (projectId: number, environment: number) => {
-  try {
-    const storageKey = `project_environment_${projectId}`;
-    localStorage.setItem(storageKey, String(environment));
-  } catch (error) {
-    console.error('保存环境选择失败:', error);
+// 获取代码来源的 TFS/Git 名称（异步按 codeMode + codeSourceId 查询）
+const codeSourceName = ref("");
+const codeSourceResolved = ref(false);
+let codeSourceResolveToken = 0;
+const refreshCodeSourceName = async () => {
+  const token = ++codeSourceResolveToken;
+  const { codeMode, codeSourceId } = state.publishData.appconfigData;
+  if ((codeMode !== "TFS" && codeMode !== "Git") || !codeSourceId) {
+    codeSourceName.value = "";
+    codeSourceResolved.value = true;
+    return;
   }
+  codeSourceResolved.value = false;
+  const id = Number(codeSourceId);
+  let name = "";
+  if (codeMode === "TFS") {
+    const r = await tfsDb.getTfsById(id);
+    name = r.code === 0 ? String(r.data?.data?.tfsName || "") : "";
+  } else {
+    const r = await gitDb.getGitById(id);
+    name = r.code === 0 ? String(r.data?.data?.gitName || "") : "";
+  }
+  if (token !== codeSourceResolveToken) return;
+  codeSourceName.value = name;
+  codeSourceResolved.value = true;
 };
+watch(
+  () => [state.publishData.appconfigData.codeMode, state.publishData.appconfigData.codeSourceId],
+  () => { void refreshCodeSourceName(); },
+  { immediate: true }
+);
 
-// 从本地存储恢复环境选择
-const restoreEnvironmentFromStorage = (projectId: number): number | null => {
-  try {
-    const storageKey = `project_environment_${projectId}`;
-    const savedEnv = localStorage.getItem(storageKey);
-    return savedEnv ? Number(savedEnv) : null;
-  } catch (error) {
-    console.error('恢复环境选择失败:', error);
-    return null;
-  }
+// 显示获取代码来源
+const showCodeSource = () => {
+  const { codeMode, codeSourceId } = state.publishData.appconfigData;
+  if ((codeMode !== "TFS" && codeMode !== "Git") || !codeSourceId) return "未配置";
+  if (!codeSourceResolved.value) return `${codeMode}：读取中…`;
+  return codeSourceName.value ? `${codeMode}：${codeSourceName.value}` : `${codeMode}：未查询到对应配置`;
 };
 
 // 显示dll获取方式
@@ -4835,6 +4934,13 @@ const printInfoLog = (
     if (el) el.scrollTop = el.scrollHeight;
   });
   return logPrintInfo.value.length - 1;
+};
+
+// 打印备份跳过明细：远程不存在被跳过的文件逐个列出，便于核对具体文件
+const printSkippedBackupFiles = (skippedFiles: string[]) => {
+  formatSkippedFileLines(skippedFiles, "远程不存在").forEach((line) => {
+    printInfoLog(line, "log-warning");
+  });
 };
 
 // 更新上传进度

@@ -1,15 +1,15 @@
 {
-    "version": "2.3.0",
-    "notes": "<b>功能</b><br>• 合并上游 v1.1.1：设置页新增「差异上传」开关，差异比对按需扫描远端目录，远程备份/还原遇到源文件缺失按跳过处理并输出清单<br>• 合并上游 v1.2.0：WpfClient 支持 x64/arm64 双架构发布，编译、预检、手动发布与备份还原全链路按架构分别处理<br>• 合并上游 v1.3.0：工作台重构为配置引导，应用配置新增「获取代码」来源配置，导入导出与 MCP 同步该配置<br><b>注：版本 ≤ 0.0.55 <a style='color:green' target='_blank' href='https://github.com/nickynull/publish-tools/releases/download/v2.3.0/SmomPublishStep_2.3.0_x64-setup.exe'>点击此处</a> 下载。</b>",
-    "pub_date": "2026-12-30T02:42:48Z",
+    "version": "2.3.1",
+    "notes": "<b>功能</b><br>• 服务管理新增【刷新状态】按钮，支持手动刷新并保留服务器展开状态<br><b>修复</b><br>• 修复 Windows 服务正在启动等状态被误显示为未找到服务的问题<br>• 修复 Linux Docker 查询失败被误显示为未找到容器的问题，并补全容器状态中文显示<br><b>注：版本 ≤ 0.0.55 <a style='color:green' target='_blank' href='https://github.com/nickynull/publish-tools/releases/download/v2.3.1/SmomPublishStep_2.3.1_x64-setup.exe'>点击此处</a> 下载。</b>",
+    "pub_date": "2026-12-30T04:19:20Z",
     "platforms": {
         "windows-x86_64": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRDNCN252RmdQejFWYlBHUGFpK0VVQ2Q1N2JtYWN0NmRmKzJlUXB6bHpGRGZML3VQOUlKSW02cTVTQ3ZKMEI5d0Nadm12dmREQm1aLzVlNDJLR0hKVXFzNDF6azhmUXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTk4NTQwCWZpbGU6U21vbVB1Ymxpc2hTdGVwXzIuMy4wX3g2NC1zZXR1cC5leGUKU3pYV3FXTGFic2V1RllkRDFYdDlaakRaY2NkemdJeTVZZ25SVzZoNlZ6TkZiT2l4M3N3dkJVOWYvZzQrTG90dlhZWWphQUlGa0J2cXYxMHUrL3BCREE9PQo=",
-            "url": "https://github.com/nickynull/publish-tools/releases/download/v2.3.0/SmomPublishStep_2.3.0_x64-setup.exe"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRDNCN252RmdQejAzV3lRNkNxSDV2Q2h2cTR3alZITm9mZkt5RWpGMWdqaDZRZ0FyQk10Ukx0NkxmSjdrT2ZYV2RNdTdVWmRXQVF1d3hWNWZ4blQyUWMzTTZqZjV3Z2dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjA0MzMxCWZpbGU6U21vbVB1Ymxpc2hTdGVwXzIuMy4xX3g2NC1zZXR1cC5leGUKTHk0WXBqKzNRYm9Hb2t6ZEVPSmJXeER5dDMydUY5Z0xqWHd4YTF5OWp4c1J3aDlZM05nY3VORzR1b3haRmFUWTJJZjZzdzlGcjhkOGZ1SDRHbzZlRFE9PQo=",
+            "url": "https://github.com/nickynull/publish-tools/releases/download/v2.3.1/SmomPublishStep_2.3.1_x64-setup.exe"
         },
         "windows-msi": {
-            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRDNCN252RmdQejdnUnBVZFk2Z2tuc1hWSjhWNXJFRFRhL3V4YWtCSVV2SFp2aFZoWDE1ZkU4VjVqcUdQT2pFQTdxRzMrc0R0Q0Q2UFFqTU5lNDZPby9xVjk4M3FnbndNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTk4NTQwCWZpbGU6U21vbVB1Ymxpc2hTdGVwXzIuMy4wX3g2NF96aC1DTi5tc2kKTGhKZWNJVTJ3YWhGVzVVSVBvZGZXQnR3R29aZm1XeDZrTG04TkR0WkQ3ZmRRa3prdy9JTUMwWVR1akVyZVBWMFZudUNzVGoyRFJMZVNPNVpqYWg0RGc9PQo=",
-            "url": "https://github.com/nickynull/publish-tools/releases/download/v2.3.0/SmomPublishStep_2.3.0_x64_zh-CN.msi"
+            "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRRDNCN252RmdQejJxT2o5U1VpMXZzQlpyemlRd1pPYzNzZzdzdlA5UXh0NElvcUF4cE1Ta0FzM0dkNFlMamt1R3JFaFJBaVFNMDFtcUxiNlJzTDUvMWJWNkhwSG1LMVFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjA0MzMxCWZpbGU6U21vbVB1Ymxpc2hTdGVwXzIuMy4xX3g2NF96aC1DTi5tc2kKV2JYSDU1aSt6a05OdGIyTk5INzZNY0ZMYy9ZTWdIc2FRTC81ZUtUbmovOC9GTGlmTjBFNVIvMEtNR0NtbWlHYlR5b01NaVpDNXJKbUxGcXFNNDJzRHc9PQo=",
+            "url": "https://github.com/nickynull/publish-tools/releases/download/v2.3.1/SmomPublishStep_2.3.1_x64_zh-CN.msi"
         }
     }
 }
